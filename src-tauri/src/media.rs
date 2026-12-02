@@ -6,7 +6,7 @@ use crate::types::{
 use crate::validation::validate_media_path;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::Deserialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use uuid::Uuid;
 
@@ -16,8 +16,38 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+pub fn resolve_binary(program: &str) -> PathBuf {
+    let exe_name = if cfg!(target_os = "windows") && !program.ends_with(".exe") {
+        format!("{}.exe", program)
+    } else {
+        program.to_string()
+    };
+
+    if let Ok(current_exe) = std::env::current_exe() {
+        if let Some(exe_dir) = current_exe.parent() {
+            let candidates = [
+                exe_dir.join("bin").join(&exe_name),
+                exe_dir.join(&exe_name),
+                exe_dir.join("resources").join("bin").join(&exe_name),
+            ];
+            for candidate in candidates {
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+
+    let manifest_bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("bin").join(&exe_name);
+    if manifest_bin.is_file() {
+        return manifest_bin;
+    }
+
+    PathBuf::from(program)
+}
+
 fn hidden_command(program: &str) -> Command {
-    let mut cmd = Command::new(program);
+    let mut cmd = Command::new(resolve_binary(program));
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd

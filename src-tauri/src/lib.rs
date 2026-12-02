@@ -164,7 +164,12 @@ mod tests {
         let audio_path = tmp_dir.join("tone.wav");
         let proj_path = tmp_dir.join("sample.cutline.json");
 
-        let v_status = Command::new("ffmpeg")
+        let ffmpeg_bin = crate::media::resolve_binary("ffmpeg");
+        let ffprobe_bin = crate::media::resolve_binary("ffprobe");
+        assert!(ffmpeg_bin.ends_with("ffmpeg.exe") && ffmpeg_bin.is_file());
+        assert!(ffprobe_bin.ends_with("ffprobe.exe") && ffprobe_bin.is_file());
+
+        let v_status = Command::new(&ffmpeg_bin)
             .args([
                 "-y",
                 "-f",
@@ -182,7 +187,7 @@ mod tests {
             .expect("ffmpeg should run");
         assert!(v_status.success());
 
-        let a_status = Command::new("ffmpeg")
+        let a_status = Command::new(&ffmpeg_bin)
             .args([
                 "-y",
                 "-f",

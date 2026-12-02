@@ -24,6 +24,8 @@ coverage
 # Rust / Tauri
 src-tauri/target/
 src-tauri/gen/schemas/
+src-tauri/bin/*.exe
+src-tauri/bin/*.dll
 **/*.rs.bk
 *.pdb
 

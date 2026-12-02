@@ -1,0 +1,280 @@
+import React, { Component, useEffect, useState } from "react";
+import { AlertCircleIcon, PanelLeftOpenIcon, PanelRightOpenIcon, XIcon } from "lucide-react";
+import { ExportDialog } from "@/components/editor/ExportDialog";
+import { InspectorPanel } from "@/components/editor/InspectorPanel";
+import { LibraryPanel } from "@/components/editor/LibraryPanel";
+import { PreviewCanvas } from "@/components/editor/PreviewCanvas";
+import { TimelinePanel } from "@/components/editor/TimelinePanel";
+import { ToolRail } from "@/components/editor/ToolRail";
+import { TopBar } from "@/components/editor/TopBar";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { useAudioSync } from "@/hooks/useAudioSync";
+import { clamp } from "@/lib/timecode";
+import { EditorProvider, useEditor } from "@/store/editorStore";
+
+function EditorWorkspace() {
+  useAudioSync();
+
+  const {
+    errorBanner,
+    dismissError,
+    hasPlayableMedia,
+    selectedClipId,
+    togglePlayback,
+    undo,
+    redo,
+    deleteClip,
+  } = useEditor();
+
+  const [libraryWidth, setLibraryWidth] = useState(264);
+  const [libraryCollapsed, setLibraryCollapsed] = useState(false);
+
+  const [inspectorWidth, setInspectorWidth] = useState(272);
+  const [inspectorCollapsed, setInspectorCollapsed] = useState(false);
+
+  const [timelineHeight, setTimelineHeight] = useState(250);
+  const [exportOpen, setExportOpen] = useState(false);
+
+  // Global keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTextEntry =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+
+      if (isTextEntry) return;
+
+      if (e.code === "Space") {
+        if (hasPlayableMedia) {
+          e.preventDefault();
+          togglePlayback();
+        }
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        if (e.shiftKey) {
+          redo();
+        } else {
+          undo();
+        }
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        redo();
+        return;
+      }
+
+      if ((e.key === "Delete" || e.key === "Backspace") && selectedClipId) {
+        e.preventDefault();
+        deleteClip(selectedClipId);
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [hasPlayableMedia, selectedClipId, togglePlayback, undo, redo, deleteClip]);
+
+  const startLibraryResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = libraryWidth;
+    const onMove = (ev: MouseEvent) => {
+      setLibraryWidth(clamp(startW + (ev.clientX - startX), 200, 420));
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const startInspectorResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = inspectorWidth;
+    const onMove = (ev: MouseEvent) => {
+      setInspectorWidth(clamp(startW - (ev.clientX - startX), 220, 420));
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const startTimelineResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = timelineHeight;
+    const onMove = (ev: MouseEvent) => {
+      const maxH = Math.max(200, window.innerHeight - 280);
+      setTimelineHeight(clamp(startH - (ev.clientY - startY), 170, maxH));
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  return (
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-background text-foreground">
+      <TopBar onOpenExport={() => setExportOpen(true)} />
+
+      {errorBanner && (
+        <div className="border-b border-border bg-card px-3 py-2">
+          <Alert variant="destructive" className="pr-8">
+            <AlertCircleIcon />
+            <AlertTitle>{errorBanner.message}</AlertTitle>
+            {errorBanner.details && <AlertDescription>{errorBanner.details}</AlertDescription>}
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label="Dismiss error"
+              onClick={dismissError}
+              className="absolute top-2 right-2 text-destructive hover:text-destructive"
+            >
+              <XIcon className="size-3.5" />
+            </Button>
+          </Alert>
+        </div>
+      )}
+
+      {/* Main workspace below TopBar */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {/* Left: ToolRail + LibraryPanel extending to bottom */}
+        <ToolRail onSelectTool={() => setLibraryCollapsed(false)} />
+
+        <LibraryPanel
+          width={libraryWidth}
+          collapsed={libraryCollapsed}
+          onToggleCollapse={() => setLibraryCollapsed(true)}
+        />
+
+        {!libraryCollapsed ? (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize library panel"
+            onMouseDown={startLibraryResize}
+            className="w-1 shrink-0 cursor-ew-resize bg-transparent hover:bg-ring/30"
+          />
+        ) : (
+          <div className="flex shrink-0 flex-col items-center border-r border-border bg-card py-2 px-1">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label="Expand library panel"
+                  onClick={() => setLibraryCollapsed(false)}
+                >
+                  <PanelLeftOpenIcon className="size-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>Expand library</TooltipContent>
+            </Tooltip>
+          </div>
+        )}
+
+        {/* Right workspace: Preview + Inspector above Timeline */}
+        <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          <div className="flex min-h-0 flex-1 overflow-hidden">
+            <PreviewCanvas />
+
+            {!inspectorCollapsed ? (
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize inspector panel"
+                onMouseDown={startInspectorResize}
+                className="w-1 shrink-0 cursor-ew-resize bg-transparent hover:bg-ring/30"
+              />
+            ) : (
+              <div className="flex shrink-0 flex-col items-center border-l border-border bg-card py-2 px-1">
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label="Expand inspector panel"
+                      onClick={() => setInspectorCollapsed(false)}
+                    >
+                      <PanelRightOpenIcon className="size-3.5" />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>Expand inspector</TooltipContent>
+                </Tooltip>
+              </div>
+            )}
+
+            <InspectorPanel
+              width={inspectorWidth}
+              collapsed={inspectorCollapsed}
+              onToggleCollapse={() => setInspectorCollapsed(true)}
+            />
+          </div>
+
+          <TimelinePanel height={timelineHeight} onResizeStart={startTimelineResize} />
+        </div>
+      </div>
+
+      <ExportDialog open={exportOpen} onOpenChange={setExportOpen} />
+    </div>
+  );
+}
+
+class ErrorBoundary extends Component<
+  { children: React.ReactNode },
+  { error: Error | null }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { error: null };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="flex h-screen w-screen items-center justify-center bg-background p-6 text-foreground">
+          <div className="max-w-lg rounded-md border border-destructive/40 bg-card p-5">
+            <h1 className="text-sm font-semibold text-destructive">Application Error</h1>
+            <p className="mt-2 text-xs text-muted-foreground">{this.state.error.message}</p>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+export function App() {
+  return (
+    <ErrorBoundary>
+      <TooltipProvider>
+        <EditorProvider>
+          <EditorWorkspace />
+        </EditorProvider>
+      </TooltipProvider>
+    </ErrorBoundary>
+  );
+}
+
+export default App;

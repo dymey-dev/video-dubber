@@ -126,7 +126,7 @@ export function PreviewCanvas() {
   // Keep <video> synchronized with shared project clock
   useEffect(() => {
     const vid = videoRef.current;
-    if (!vid || !activeVideoClip || !videoSrc) return;
+    if (!vid || !activeVideoClip || !videoSrc || activeVideoAsset?.kind === "image") return;
 
     const elapsedMs = currentTimeMs - activeVideoClip.startMs;
     const desiredSec = (activeVideoClip.sourceStartMs + elapsedMs) / 1000;
@@ -150,7 +150,7 @@ export function PreviewCanvas() {
     } else if (!vid.paused) {
       vid.pause();
     }
-  }, [activeVideoClip, videoSrc, currentTimeMs, isPlaying, videoTrack, anyTrackSolo]);
+  }, [activeVideoClip, activeVideoAsset?.kind, videoSrc, currentTimeMs, isPlaying, videoTrack, anyTrackSolo]);
 
   const selectedVisualClip =
     (activeVideoClip && activeVideoClip.id === selectedClipId && activeVideoClip) ||
@@ -270,23 +270,42 @@ export function PreviewCanvas() {
             )}
           >
             {activeVideoClip && videoSrc ? (
-              <video
-                ref={videoRef}
-                src={videoSrc}
-                playsInline
-                preload="auto"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  selectClip(activeVideoClip.id);
-                }}
-                style={{
-                  opacity: clamp((vp?.opacity ?? 100) / 100, 0, 1),
-                  transform: `translate(${vp?.positionX ?? 0}px, ${vp?.positionY ?? 0}px) scale(${
-                    (vp?.scale ?? 100) / 100
-                  }) rotate(${vp?.rotation ?? 0}deg)`,
-                }}
-                className="size-full object-contain cursor-pointer"
-              />
+              activeVideoAsset?.kind === "image" ? (
+                <img
+                  src={videoSrc}
+                  alt={activeVideoAsset.name}
+                  draggable={false}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    selectClip(activeVideoClip.id);
+                  }}
+                  style={{
+                    opacity: clamp((vp?.opacity ?? 100) / 100, 0, 1),
+                    transform: `translate(${vp?.positionX ?? 0}px, ${vp?.positionY ?? 0}px) scale(${
+                      (vp?.scale ?? 100) / 100
+                    }) rotate(${vp?.rotation ?? 0}deg)`,
+                  }}
+                  className="size-full object-contain cursor-pointer"
+                />
+              ) : (
+                <video
+                  ref={videoRef}
+                  src={videoSrc}
+                  playsInline
+                  preload="auto"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    selectClip(activeVideoClip.id);
+                  }}
+                  style={{
+                    opacity: clamp((vp?.opacity ?? 100) / 100, 0, 1),
+                    transform: `translate(${vp?.positionX ?? 0}px, ${vp?.positionY ?? 0}px) scale(${
+                      (vp?.scale ?? 100) / 100
+                    }) rotate(${vp?.rotation ?? 0}deg)`,
+                  }}
+                  className="size-full object-contain cursor-pointer"
+                />
+              )
             ) : (
               <div className="flex flex-col items-center justify-center gap-1 px-4 text-center">
                 <span className="text-xs font-medium text-muted-foreground">No media</span>

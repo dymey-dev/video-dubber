@@ -403,7 +403,26 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
             filters: [
               {
                 name: "Media Files",
-                extensions: ["mp4", "mov", "mkv", "webm", "avi", "m4v", "wav", "mp3"],
+                extensions: [
+                  "mp4",
+                  "mov",
+                  "mkv",
+                  "webm",
+                  "avi",
+                  "m4v",
+                  "wav",
+                  "mp3",
+                  "png",
+                  "jpg",
+                  "jpeg",
+                  "webp",
+                  "gif",
+                  "bmp",
+                ],
+              },
+              {
+                name: "Images",
+                extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp"],
               },
             ],
           });
@@ -430,7 +449,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
 
   const addAssetToTimeline = useCallback(
     (asset: MediaAsset, targetTrackId?: string, startMs?: number) => {
-      const targetKind = asset.kind === "video" ? "video" : "audio";
+      const targetKind = asset.kind === "audio" ? "audio" : "video";
       const track =
         (targetTrackId
           ? projectRef.current.tracks.find((t) => t.id === targetTrackId && t.kind === targetKind)
@@ -475,7 +494,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
       setSelectedClipId(newClipId);
 
       // Generate real multi-frame thumbnail strip in the background for video clips
-      if (targetKind === "video" && isTauriRuntime()) {
+      if (asset.kind === "video" && isTauriRuntime()) {
         const frameCount = clamp(Math.ceil(asset.durationMs / 2500), 3, 16);
         commands
           .generateTimelineThumbnails({
@@ -756,11 +775,14 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
         clips: prev.clips.map((c) => {
           if (c.id !== clipId) return c;
           const rounded = Math.max(0, Math.round(newBoundaryMs));
+          const isExtendable =
+            c.kind === "captions" ||
+            prev.assets.find((a) => a.id === c.assetId)?.kind === "image";
 
           if (edge === "left") {
             const clipEnd = c.startMs + c.durationMs;
             const maxStart = clipEnd - minDuration;
-            const minStart = c.kind === "captions" ? 0 : Math.max(0, c.startMs - c.sourceStartMs);
+            const minStart = isExtendable ? 0 : Math.max(0, c.startMs - c.sourceStartMs);
             const clampedStart = clamp(rounded, minStart, maxStart);
             const delta = clampedStart - c.startMs;
             return {
@@ -772,7 +794,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
           } else {
             const minEnd = c.startMs + minDuration;
             const maxEnd =
-              c.kind === "captions"
+              isExtendable
                 ? Number.MAX_SAFE_INTEGER
                 : c.startMs + (c.sourceDurationMs - c.sourceStartMs);
             const clampedEnd = clamp(rounded, minEnd, maxEnd);

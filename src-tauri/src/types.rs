@@ -20,6 +20,7 @@ pub enum AspectRatio {
 pub enum MediaKind {
     Video,
     Audio,
+    Image,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, PartialEq, Eq)]

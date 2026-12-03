@@ -4,6 +4,7 @@ import {
   CaptionsIcon,
   FileAudioIcon,
   FileVideoIcon,
+  ImageIcon,
   PanelLeftCloseIcon,
   PlayIcon,
   PlusIcon,
@@ -105,7 +106,7 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
       className="group flex flex-col gap-1.5 rounded-md border border-border bg-card p-2 transition-colors hover:border-ring/60 cursor-grab active:cursor-grabbing"
     >
       <div className="relative flex h-24 w-full items-center justify-center overflow-hidden rounded-sm bg-muted">
-        {asset.kind === "video" && asset.thumbnailDataUrl ? (
+        {(asset.kind === "video" || asset.kind === "image") && asset.thumbnailDataUrl ? (
           <img
             src={asset.thumbnailDataUrl}
             alt={asset.name}
@@ -114,6 +115,8 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
           />
         ) : asset.kind === "video" ? (
           <FileVideoIcon className="size-7 text-muted-foreground" />
+        ) : asset.kind === "image" ? (
+          <ImageIcon className="size-7 text-muted-foreground" />
         ) : (
           <div className="flex flex-col items-center gap-1 text-audio-waveform">
             <FileAudioIcon className="size-7" />
@@ -203,7 +206,7 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
                   <UploadIcon className="size-6 text-muted-foreground" />
                   <p className="text-xs font-medium text-foreground">No media imported</p>
                   <p className="text-[11px] leading-relaxed text-muted-foreground">
-                    Click Import Media or drag and drop local video, WAV, or MP3 files here.
+                    Click Import Media or drag and drop local video, image, WAV, or MP3 files here.
                   </p>
                 </div>
               ) : (

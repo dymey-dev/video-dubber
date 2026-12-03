@@ -5,6 +5,7 @@ use std::path::Path;
 
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "mkv", "webm", "avi", "m4v"];
 const AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3"];
+const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp"];
 
 pub fn validate_media_path(path: &str) -> Result<MediaKind, AppError> {
     let trimmed = path.trim();
@@ -30,9 +31,11 @@ pub fn validate_media_path(path: &str) -> Result<MediaKind, AppError> {
         Ok(MediaKind::Video)
     } else if AUDIO_EXTENSIONS.contains(&ext.as_str()) {
         Ok(MediaKind::Audio)
+    } else if IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+        Ok(MediaKind::Image)
     } else {
         Err(AppError::unsupported_media(format!(
-            "Unsupported media format '.{}'. Supported video: mp4, mov, mkv, webm, avi, m4v. Supported audio: wav, mp3.",
+            "Unsupported media format '.{}'. Supported video: mp4, mov, mkv, webm, avi, m4v. Supported audio: wav, mp3. Supported image: png, jpg, jpeg, webp, gif, bmp.",
             ext
         )))
     }

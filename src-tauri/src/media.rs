@@ -256,15 +256,21 @@ pub fn import_single_media_path(raw_path: &str) -> Result<MediaAsset, AppError> 
         .unwrap_or("Untitled Media")
         .to_string();
 
+    let duration_ms = match kind {
+        MediaKind::Image if meta.duration_ms <= 100 => 5000,
+        _ => meta.duration_ms,
+    };
+
     let thumbnail_data_url = match kind {
         MediaKind::Video => {
-            let preview_ts = (meta.duration_ms as f64 / 1000.0 * 0.1).min(1.0);
+            let preview_ts = (duration_ms as f64 / 1000.0 * 0.1).min(1.0);
             extract_frame_data_url(raw_path, preview_ts, 320)
         }
+        MediaKind::Image => extract_frame_data_url(raw_path, 0.0, 320),
         MediaKind::Audio => None,
     };
 
-    let waveform_peaks = if kind == MediaKind::Audio || meta.has_audio {
+    let waveform_peaks = if kind == MediaKind::Audio || (kind == MediaKind::Video && meta.has_audio) {
         extract_waveform_peaks(raw_path, 160)
     } else {
         Vec::new()
@@ -275,7 +281,7 @@ pub fn import_single_media_path(raw_path: &str) -> Result<MediaAsset, AppError> 
         name,
         path: raw_path.to_string(),
         kind,
-        duration_ms: meta.duration_ms,
+        duration_ms,
         width: meta.width,
         height: meta.height,
         thumbnail_data_url,

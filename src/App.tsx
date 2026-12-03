@@ -1,6 +1,5 @@
 import React, { Component, useEffect, useState } from "react";
 import { AlertCircleIcon, PanelLeftOpenIcon, PanelRightOpenIcon, XIcon } from "lucide-react";
-import { ExportDialog } from "@/components/editor/ExportDialog";
 import { InspectorPanel } from "@/components/editor/InspectorPanel";
 import { LibraryPanel } from "@/components/editor/LibraryPanel";
 import { PreviewCanvas } from "@/components/editor/PreviewCanvas";
@@ -35,7 +34,6 @@ function EditorWorkspace() {
   const [inspectorCollapsed, setInspectorCollapsed] = useState(false);
 
   const [timelineHeight, setTimelineHeight] = useState(250);
-  const [exportOpen, setExportOpen] = useState(false);
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -132,7 +130,7 @@ function EditorWorkspace() {
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-background text-foreground">
-      <TopBar onOpenExport={() => setExportOpen(true)} />
+      <TopBar />
 
       {errorBanner && (
         <div className="border-b border-border bg-card px-3 py-2">
@@ -232,7 +230,6 @@ function EditorWorkspace() {
         </div>
       </div>
 
-      <ExportDialog open={exportOpen} onOpenChange={setExportOpen} />
     </div>
   );
 }

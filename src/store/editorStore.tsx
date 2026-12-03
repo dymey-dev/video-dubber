@@ -7,6 +7,7 @@ import React, {
   useRef,
   useState,
 } from "react";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { AppError } from "@/bindings/AppError";
 import type { AspectRatio } from "@/bindings/AspectRatio";
@@ -34,6 +35,7 @@ export interface VoiceProfile {
   name: string;
   voiceShortName: string;
   rate?: string | null;
+  gender?: string | null;
   isDefault?: boolean;
 }
 
@@ -43,6 +45,7 @@ export const DEFAULT_VOICE_PROFILES: VoiceProfile[] = [
     name: "Khmer Piseth",
     voiceShortName: "km-KH-PisethNeural",
     rate: null,
+    gender: "Male",
     isDefault: true,
   },
   {
@@ -50,9 +53,38 @@ export const DEFAULT_VOICE_PROFILES: VoiceProfile[] = [
     name: "Khmer Sreymom",
     voiceShortName: "km-KH-SreymomNeural",
     rate: null,
+    gender: "Female",
     isDefault: true,
   },
 ];
+
+function detectCaptionGenderTag(text: string): "male" | "female" | null {
+  const match = text.match(/\[(male|female)\]/i);
+  if (!match) return null;
+  return match[1].toLowerCase() === "female" ? "female" : "male";
+}
+
+function findVoiceProfileForGender(
+  profiles: VoiceProfile[],
+  targetGender: "male" | "female",
+  voiceGenderMap?: Map<string, string>
+): VoiceProfile | undefined {
+  return profiles.find((profile) => {
+    const explicit = profile.gender?.trim().toLowerCase();
+    if (explicit === "male" || explicit === "female") {
+      return explicit === targetGender;
+    }
+    const mapped = voiceGenderMap?.get(profile.voiceShortName)?.trim().toLowerCase();
+    if (mapped === "male" || mapped === "female") {
+      return mapped === targetGender;
+    }
+    const combined = `${profile.name} ${profile.voiceShortName}`;
+    if (targetGender === "female") {
+      return /\bfemale\b|sreymom/i.test(combined);
+    }
+    return !/\bfemale\b/i.test(combined) && /\bmale\b|piseth/i.test(combined);
+  });
+}
 
 const VOICE_PROFILES_STORAGE_KEY = "cutline.voiceProfiles.v1";
 
@@ -86,7 +118,8 @@ function saveVoiceProfiles(profiles: VoiceProfile[]): void {
 interface EditorContextValue {
   project: ProjectDocument;
   projectFilePath: string | null;
-  currentTimeMs: number;
+  getCurrentTimeMs: () => number;
+  subscribeCurrentTime: (listener: (ms: number) => void) => () => void;
   isPlaying: boolean;
   selectedClipId: string | null;
   selectedClip: TimelineClip | null;
@@ -100,7 +133,12 @@ interface EditorContextValue {
   hasPlayableMedia: boolean;
   totalDurationMs: number;
   voiceProfiles: VoiceProfile[];
-  addVoiceProfile: (name: string, voiceShortName: string, rate?: string | null) => VoiceProfile;
+  addVoiceProfile: (
+    name: string,
+    voiceShortName: string,
+    rate?: string | null,
+    gender?: string | null
+  ) => VoiceProfile;
   updateVoiceProfile: (
     profileId: string,
     patch: { name?: string; voiceShortName?: string; rate?: string | null }
@@ -163,7 +201,6 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
   const [future, setFuture] = useState<ProjectDocument[]>([]);
   const [projectFilePath, setProjectFilePath] = useState<string | null>(null);
 
-  const [currentTimeMs, setCurrentTimeMsState] = useState<number>(0);
   const [isPlaying, setIsPlayingState] = useState<boolean>(false);
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [activeTool, setActiveTool] = useState<ToolTab>("media");
@@ -182,8 +219,26 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
   const isPlayingRef = useRef(isPlaying);
   isPlayingRef.current = isPlaying;
 
-  const currentTimeRef = useRef(currentTimeMs);
-  currentTimeRef.current = currentTimeMs;
+  const currentTimeRef = useRef<number>(0);
+  const timeListenersRef = useRef<Set<(ms: number) => void>>(new Set());
+
+  const emitCurrentTime = useCallback((ms: number) => {
+    const clamped = Math.max(0, ms);
+    currentTimeRef.current = clamped;
+    const rounded = Math.round(clamped);
+    for (const listener of timeListenersRef.current) {
+      listener(rounded);
+    }
+  }, []);
+
+  const getCurrentTimeMs = useCallback(() => Math.round(currentTimeRef.current), []);
+
+  const subscribeCurrentTime = useCallback((listener: (ms: number) => void) => {
+    timeListenersRef.current.add(listener);
+    return () => {
+      timeListenersRef.current.delete(listener);
+    };
+  }, []);
 
   useEffect(() => {
     if (isTauriRuntime()) {
@@ -231,20 +286,22 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
-  const setCurrentTimeMs = useCallback((ms: number) => {
-    const clamped = Math.max(0, Math.round(ms));
-    setCurrentTimeMsState(clamped);
-  }, []);
+  const setCurrentTimeMs = useCallback(
+    (ms: number) => {
+      emitCurrentTime(Math.max(0, Math.round(ms)));
+    },
+    [emitCurrentTime]
+  );
 
   const setIsPlaying = useCallback(
     (playing: boolean) => {
       if (playing && !hasPlayableMedia) return;
       if (playing && currentTimeRef.current >= totalDurationRef.current && totalDurationRef.current > 0) {
-        setCurrentTimeMsState(0);
+        emitCurrentTime(0);
       }
       setIsPlayingState(playing);
     },
-    [hasPlayableMedia]
+    [hasPlayableMedia, emitCurrentTime]
   );
 
   const togglePlayback = useCallback(() => {
@@ -257,31 +314,31 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     }
   }, [hasPlayableMedia, isPlaying]);
 
-  // Shared project clock loop
+  // Shared project clock loop (no React re-render per frame)
   useEffect(() => {
     if (!isPlaying) return;
     let rafId = 0;
     let lastTimestamp = performance.now();
 
     const tick = (now: number) => {
-      const delta = now - lastTimestamp;
+      const delta = Math.min(100, Math.max(0, now - lastTimestamp));
       lastTimestamp = now;
       const nextMs = currentTimeRef.current + delta;
       const endMs = totalDurationRef.current;
 
       if (endMs > 0 && nextMs >= endMs) {
-        setCurrentTimeMsState(endMs);
+        emitCurrentTime(endMs);
         setIsPlayingState(false);
         return;
       }
 
-      setCurrentTimeMsState(Math.round(nextMs));
+      emitCurrentTime(nextMs);
       rafId = requestAnimationFrame(tick);
     };
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying]);
+  }, [isPlaying, emitCurrentTime]);
 
   const dismissError = useCallback(() => setErrorBanner(null), []);
   const reportError = useCallback((err: unknown) => {
@@ -316,7 +373,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
       setPast([]);
       setFuture([]);
       setSelectedClipId(null);
-      setCurrentTimeMsState(0);
+      emitCurrentTime(0);
       setProjectFilePath(null);
       setErrorBanner(null);
     } catch (err) {
@@ -346,7 +403,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
       setPast([]);
       setFuture([]);
       setSelectedClipId(null);
-      setCurrentTimeMsState(0);
+      emitCurrentTime(0);
       setProjectFilePath(chosen);
       setErrorBanner(null);
     } catch (err) {
@@ -483,7 +540,12 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
             ? { volume: 100, fadeInMs: 0, fadeOutMs: 0, speed: 1, preservePitch: false }
             : null,
         captionProps: null,
-        thumbnails: asset.thumbnailDataUrl ? [asset.thumbnailDataUrl] : [],
+        thumbnails:
+          asset.thumbnailDataUrl
+            ? [asset.thumbnailDataUrl]
+            : asset.kind === "image"
+              ? [isTauriRuntime() ? convertFileSrc(asset.path) : asset.path]
+              : [],
         waveformPeaks: asset.waveformPeaks,
       };
 
@@ -578,22 +640,50 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
       if (!track) return;
 
       const res = await commands.importCaptions({ path: selected });
-      const newClips: TimelineClip[] = res.cues.map((cue) => ({
-        id: crypto.randomUUID(),
-        trackId: track.id,
-        assetId: null,
-        kind: "captions",
-        name: cue.text.slice(0, 40) || "Caption",
-        startMs: Math.max(0, Math.round(cue.startMs)),
-        durationMs: Math.max(200, Math.round(cue.durationMs)),
-        sourceStartMs: 0,
-        sourceDurationMs: Math.max(200, Math.round(cue.durationMs)),
-        videoProps: null,
-        audioProps: null,
-        captionProps: createDefaultCaptionProps(cue.text),
-        thumbnails: [],
-        waveformPeaks: [],
-      }));
+      const hasGenderTags = res.cues.some((cue) => detectCaptionGenderTag(cue.text) !== null);
+      let voiceGenderMap: Map<string, string> | undefined;
+      if (
+        hasGenderTags &&
+        isTauriRuntime() &&
+        voiceProfilesRef.current.some((p) => !p.gender)
+      ) {
+        try {
+          const voicesRes = await commands.listTtsVoices();
+          voiceGenderMap = new Map(voicesRes.voices.map((v) => [v.shortName, v.gender]));
+        } catch {
+          // Fall back to local profile metadata and name heuristics
+        }
+      }
+
+      const newClips: TimelineClip[] = res.cues.map((cue) => {
+        const genderTag = detectCaptionGenderTag(cue.text);
+        const matchedProfile = genderTag
+          ? findVoiceProfileForGender(voiceProfilesRef.current, genderTag, voiceGenderMap)
+          : undefined;
+        const cleanedText = cue.text
+          .replace(/\[(male|female)\]\s*/gi, "")
+          .replace(/\s+/g, " ")
+          .trim();
+        return {
+          id: crypto.randomUUID(),
+          trackId: track.id,
+          assetId: null,
+          kind: "captions",
+          name: cleanedText.slice(0, 40) || "Caption",
+          startMs: Math.max(0, Math.round(cue.startMs)),
+          durationMs: Math.max(200, Math.round(cue.durationMs)),
+          sourceStartMs: 0,
+          sourceDurationMs: Math.max(200, Math.round(cue.durationMs)),
+          videoProps: null,
+          audioProps: null,
+          captionProps: {
+            ...createDefaultCaptionProps(cleanedText),
+            voiceProfileId: matchedProfile?.id ?? null,
+          },
+          thumbnails: [],
+          waveformPeaks: [],
+        };
+      });
 
       if (newClips.length === 0) return;
 
@@ -630,10 +720,22 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
           startMs: number;
           asset: MediaAsset;
         }[] = [];
+        let firstError: AppError | null = null;
+        let failedCount = 0;
 
-        for (const cap of targets) {
-          const text = (cap.captionProps?.text || cap.name).trim();
-          if (!text) continue;
+        for (let i = 0; i < targets.length; i += 1) {
+          const cap = targets[i];
+          const rawText = (cap.captionProps?.text || cap.name).trim();
+          const spokenText = rawText
+            .replace(/\[(male|female)\]/gi, "")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (!spokenText || !/[\p{L}\p{N}]/u.test(spokenText)) continue;
+
+          if (i > 0 && targets.length > 1) {
+            await new Promise((resolve) => setTimeout(resolve, 150));
+          }
+
           const profileId = cap.captionProps?.voiceProfileId;
           const profile = profileId
             ? voiceProfilesRef.current.find((p) => p.id === profileId)
@@ -643,19 +745,32 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
             voiceShortName ||
             DEFAULT_VOICE_PROFILES[0].voiceShortName;
           const resolvedRate = profile?.rate ?? null;
-          const res = await commands.synthesizeSpeech({
-            text,
-            voice: resolvedVoice,
-            rate: resolvedRate,
-          });
-          results.push({
-            captionId: cap.id,
-            startMs: cap.startMs,
-            asset: res.asset,
-          });
+
+          try {
+            const res = await commands.synthesizeSpeech({
+              text: spokenText,
+              voice: resolvedVoice,
+              rate: resolvedRate,
+            });
+            results.push({
+              captionId: cap.id,
+              startMs: cap.startMs,
+              asset: res.asset,
+            });
+          } catch (err) {
+            failedCount += 1;
+            if (!firstError) {
+              firstError = normalizeAppError(err);
+            }
+          }
         }
 
-        if (results.length === 0) return;
+        if (results.length === 0) {
+          if (firstError) {
+            setErrorBanner(firstError);
+          }
+          return;
+        }
 
         commitProject((prev) => {
           let voiceoverTrack = prev.tracks.find(
@@ -712,7 +827,15 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
           };
         });
 
-        setErrorBanner(null);
+        if (failedCount > 0) {
+          setErrorBanner({
+            code: firstError?.code ?? "internalError",
+            message: `Generated ${results.length} caption(s); ${failedCount} failed.`,
+            details: firstError?.details ?? firstError?.message ?? null,
+          });
+        } else {
+          setErrorBanner(null);
+        }
       } catch (err) {
         setErrorBanner(normalizeAppError(err));
       }
@@ -918,13 +1041,19 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
   );
 
   const addVoiceProfile = useCallback(
-    (name: string, voiceShortName: string, rate: string | null = null): VoiceProfile => {
+    (
+      name: string,
+      voiceShortName: string,
+      rate: string | null = null,
+      gender: string | null = null
+    ): VoiceProfile => {
       const trimmedName = name.trim() || voiceShortName;
       const created: VoiceProfile = {
         id: `vp-${crypto.randomUUID().slice(0, 8)}`,
         name: trimmedName,
         voiceShortName,
         rate,
+        gender,
         isDefault: false,
       };
       setVoiceProfiles((prev) => {
@@ -1034,7 +1163,8 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
   const value: EditorContextValue = {
     project,
     projectFilePath,
-    currentTimeMs,
+    getCurrentTimeMs,
+    subscribeCurrentTime,
     isPlaying,
     selectedClipId,
     selectedClip,

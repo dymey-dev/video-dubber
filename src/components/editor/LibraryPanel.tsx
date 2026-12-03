@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   CaptionsIcon,
   FileAudioIcon,
   FileVideoIcon,
-  ImageIcon,
   PanelLeftCloseIcon,
   PlayIcon,
   PlusIcon,
@@ -106,7 +106,17 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
       className="group flex flex-col gap-1.5 rounded-md border border-border bg-card p-2 transition-colors hover:border-ring/60 cursor-grab active:cursor-grabbing"
     >
       <div className="relative flex h-24 w-full items-center justify-center overflow-hidden rounded-sm bg-muted">
-        {(asset.kind === "video" || asset.kind === "image") && asset.thumbnailDataUrl ? (
+        {asset.kind === "image" ? (
+          <img
+            src={
+              asset.thumbnailDataUrl ??
+              (isTauriRuntime() ? convertFileSrc(asset.path) : asset.path)
+            }
+            alt={asset.name}
+            className="size-full object-cover"
+            draggable={false}
+          />
+        ) : asset.kind === "video" && asset.thumbnailDataUrl ? (
           <img
             src={asset.thumbnailDataUrl}
             alt={asset.name}
@@ -115,8 +125,6 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
           />
         ) : asset.kind === "video" ? (
           <FileVideoIcon className="size-7 text-muted-foreground" />
-        ) : asset.kind === "image" ? (
-          <ImageIcon className="size-7 text-muted-foreground" />
         ) : (
           <div className="flex flex-col items-center gap-1 text-audio-waveform">
             <FileAudioIcon className="size-7" />

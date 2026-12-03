@@ -446,7 +446,7 @@ function CaptionTtsTab({
     if (!voiceShortName) return;
     const matchedVoice = voices.find((v) => v.shortName === voiceShortName);
     const label = profileNameInput.trim() || matchedVoice?.friendlyName || voiceShortName;
-    const created = addVoiceProfile(label, voiceShortName);
+    const created = addVoiceProfile(label, voiceShortName, null, matchedVoice?.gender ?? null);
     updateClipProps(clipId, { captionProps: { voiceProfileId: created.id } });
     setSelectedVoice(voiceShortName);
     setAddPopoverOpen(false);

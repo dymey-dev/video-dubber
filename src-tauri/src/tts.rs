@@ -5,7 +5,8 @@ use crate::types::{
 };
 use serde::Deserialize;
 use std::fs;
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 use uuid::Uuid;
 
 #[cfg(target_os = "windows")]
@@ -16,6 +17,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn hidden_python() -> Command {
     let mut cmd = Command::new("python");
+    cmd.env("PYTHONUTF8", "1");
+    cmd.env("PYTHONIOENCODING", "utf-8");
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
@@ -80,6 +83,54 @@ fn clean_friendly_name(short_name: &str, raw_friendly: Option<&str>) -> String {
     short_name.to_string()
 }
 
+fn format_tts_error(stderr: &str, fallback_msg: &str) -> AppError {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("getaddrinfo failed")
+        || lower.contains("clientconnectordnserror")
+        || lower.contains("nameresolutionerror")
+        || lower.contains("clientconnectorerror")
+    {
+        return AppError::new(
+            ErrorCode::InternalError,
+            "Cannot connect to Edge TTS server.",
+            Some("Please check your internet or DNS connection and try again.".to_string()),
+        );
+    }
+
+    if lower.contains("noaudioreceived") {
+        return AppError::new(
+            ErrorCode::InternalError,
+            "Edge TTS returned no audio.",
+            Some("Check the caption text or selected voice and try again.".to_string()),
+        );
+    }
+
+    if lower.contains("timeout") || lower.contains("timed out") {
+        return AppError::new(
+            ErrorCode::InternalError,
+            "Edge TTS request timed out.",
+            Some("Your connection may be slow or unstable. Please try again.".to_string()),
+        );
+    }
+
+    if lower.contains("no module named 'edge_tts'") || lower.contains("no module named \"edge_tts\"") {
+        return AppError::new(
+            ErrorCode::InternalError,
+            "edge-tts is not installed in Python.",
+            Some("Run: pip install edge-tts".to_string()),
+        );
+    }
+
+    let summary = stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.to_string());
+
+    AppError::new(ErrorCode::InternalError, fallback_msg, summary)
+}
+
 #[tauri::command]
 pub fn list_tts_voices() -> Result<ListTtsVoicesResponse, AppError> {
     let script = "import asyncio, json, edge_tts; print(json.dumps(asyncio.run(edge_tts.list_voices())))";
@@ -95,11 +146,10 @@ pub fn list_tts_voices() -> Result<ListTtsVoicesResponse, AppError> {
         })?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-        return Err(AppError::new(
-            ErrorCode::InternalError,
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format_tts_error(
+            &stderr,
             "Failed to load Edge TTS voices. Make sure Python and edge-tts are installed.",
-            Some(stderr),
         ));
     }
 
@@ -129,13 +179,40 @@ pub fn list_tts_voices() -> Result<ListTtsVoicesResponse, AppError> {
     Ok(ListTtsVoicesResponse { voices })
 }
 
+fn strip_gender_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('[') {
+        out.push_str(&rest[..start]);
+        let after_bracket = &rest[start + 1..];
+        if let Some(end) = after_bracket.find(']') {
+            let inner = after_bracket[..end].trim();
+            if inner.eq_ignore_ascii_case("male") || inner.eq_ignore_ascii_case("female") {
+                rest = &after_bracket[end + 1..];
+                continue;
+            }
+        }
+        out.push('[');
+        rest = after_bracket;
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[tauri::command]
 pub fn synthesize_speech(
     request: SynthesizeSpeechRequest,
 ) -> Result<SynthesizeSpeechResponse, AppError> {
-    let text = request.text.trim();
-    if text.is_empty() {
+    let raw_text = request.text.trim();
+    if raw_text.is_empty() {
         return Err(AppError::validation("Caption text cannot be empty for speech synthesis."));
+    }
+
+    let cleaned_text = strip_gender_tags(raw_text);
+    if !cleaned_text.chars().any(char::is_alphanumeric) {
+        return Err(AppError::validation(
+            "Caption text contains no speakable characters for speech synthesis.",
+        ));
     }
 
     let voice = request.voice.trim();
@@ -155,25 +232,38 @@ pub fn synthesize_speech(
     let out_path = tts_dir.join(format!("tts_{}.mp3", Uuid::new_v4()));
     let out_str = out_path.to_string_lossy().to_string();
 
-    let mut args = vec![
-        "-m".to_string(),
-        "edge_tts".to_string(),
-        "--voice".to_string(),
-        voice.to_string(),
-        "--text".to_string(),
-        text.to_string(),
-        "--write-media".to_string(),
-        out_str.clone(),
-    ];
+    let payload = serde_json::json!({
+        "text": cleaned_text,
+        "voice": voice,
+        "rate": request.rate.as_deref().map(str::trim).filter(|r| !r.is_empty()),
+        "out": out_str,
+    });
 
-    if let Some(rate) = request.rate.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
-        args.push("--rate".to_string());
-        args.push(rate.to_string());
-    }
+    let script = r#"
+import asyncio, json, sys, time, edge_tts
+p = json.loads(sys.stdin.buffer.read().decode('utf-8'))
+t = p['text'].encode('utf-8', 'ignore').decode('utf-8').strip()
+kw = {'rate': p['rate']} if p.get('rate') else {}
+last_err = None
+for attempt in range(3):
+    try:
+        asyncio.run(edge_tts.Communicate(t, p['voice'], **kw).save(p['out']))
+        last_err = None
+        break
+    except Exception as e:
+        last_err = e
+        if attempt < 2:
+            time.sleep(0.6 * (attempt + 1))
+if last_err is not None:
+    raise last_err
+"#;
 
-    let output = hidden_python()
-        .args(&args)
-        .output()
+    let mut child = hidden_python()
+        .args(["-c", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| {
             AppError::new(
                 ErrorCode::InternalError,
@@ -182,17 +272,28 @@ pub fn synthesize_speech(
             )
         })?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-        return Err(AppError::new(
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(payload.to_string().as_bytes());
+    }
+
+    let output = child.wait_with_output().map_err(|e| {
+        AppError::new(
             ErrorCode::InternalError,
+            "Could not run Edge TTS synthesis.",
+            Some(e.to_string()),
+        )
+    })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format_tts_error(
+            &stderr,
             "Edge TTS failed to generate speech audio.",
-            Some(stderr),
         ));
     }
 
     let mut asset = import_single_media_path(&out_str)?;
-    let snippet: String = text.chars().take(24).collect();
+    let snippet: String = cleaned_text.chars().take(24).collect();
     asset.name = format!("TTS - {}.mp3", snippet);
 
     Ok(SynthesizeSpeechResponse { asset })

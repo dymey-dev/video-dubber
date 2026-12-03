@@ -1,4 +1,5 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import {
   CaptionsIcon,
   FilmIcon,
@@ -25,6 +26,7 @@ import {
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { isTauriRuntime } from "@/lib/commands";
 import { formatTimecode, snapTimeMs } from "@/lib/timecode";
 import { cn } from "@/lib/utils";
 import { useEditor } from "@/store/editorStore";
@@ -54,7 +56,8 @@ function WaveformBars({ peaks }: { peaks: number[] }) {
 export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
   const {
     project,
-    currentTimeMs,
+    getCurrentTimeMs,
+    subscribeCurrentTime,
     selectedClipId,
     selectedClip,
     zoomPxPerSec,
@@ -74,11 +77,40 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
   } = useEditor();
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const playheadRef = useRef<HTMLDivElement | null>(null);
+  const timecodeRef = useRef<HTMLSpanElement | null>(null);
   const [snapGuideMs, setSnapGuideMs] = useState<number | null>(null);
+  const [canSplitSelected, setCanSplitSelected] = useState<boolean>(() => {
+    const t = getCurrentTimeMs();
+    return (
+      selectedClip !== null &&
+      t > selectedClip.startMs + 100 &&
+      t < selectedClip.startMs + selectedClip.durationMs - 100
+    );
+  });
 
   const timelineDurationMs = Math.max(60_000, totalDurationMs + 15_000);
   const trackWidthPx = Math.ceil((timelineDurationMs / 1000) * zoomPxPerSec);
-  const playheadX = (currentTimeMs / 1000) * zoomPxPerSec;
+
+  useEffect(() => {
+    const syncTimeUi = (ms: number) => {
+      if (playheadRef.current) {
+        const x = (ms / 1000) * zoomPxPerSec;
+        playheadRef.current.style.transform = `translate3d(${x}px, 0, 0)`;
+      }
+      if (timecodeRef.current) {
+        timecodeRef.current.textContent = formatTimecode(ms);
+      }
+      const nextCanSplit =
+        selectedClip !== null &&
+        ms > selectedClip.startMs + 100 &&
+        ms < selectedClip.startMs + selectedClip.durationMs - 100;
+      setCanSplitSelected((prev) => (prev === nextCanSplit ? prev : nextCanSplit));
+    };
+
+    syncTimeUi(getCurrentTimeMs());
+    return subscribeCurrentTime(syncTimeUi);
+  }, [getCurrentTimeMs, subscribeCurrentTime, zoomPxPerSec, selectedClip]);
 
   const tickIntervalSec = useMemo(() => {
     if (zoomPxPerSec >= 120) return 1;
@@ -97,7 +129,7 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
   }, [timelineDurationMs, tickIntervalSec]);
 
   const getSnapPoints = (excludeClipId?: string): number[] => {
-    const points = [0, currentTimeMs];
+    const points = [0, getCurrentTimeMs()];
     for (const c of project.clips) {
       if (c.id === excludeClipId) continue;
       points.push(c.startMs, c.startMs + c.durationMs);
@@ -211,7 +243,7 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
     const asset = project.assets.find((a) => a.id === assetId);
     if (!asset) return;
     if (
-      (asset.kind === "video" && track.kind !== "video") ||
+      ((asset.kind === "video" || asset.kind === "image") && track.kind !== "video") ||
       (asset.kind === "audio" && track.kind !== "audio")
     ) {
       return;
@@ -219,11 +251,6 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
     const dropMs = clientXToMs(e.clientX);
     addAssetToTimeline(asset, track.id, dropMs);
   };
-
-  const canSplitSelected =
-    selectedClip !== null &&
-    currentTimeMs > selectedClip.startMs + 100 &&
-    currentTimeMs < selectedClip.startMs + selectedClip.durationMs - 100;
 
   return (
     <section
@@ -363,8 +390,8 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
               style={{ width: TRACK_HEADER_WIDTH }}
               className="sticky left-0 z-30 flex shrink-0 items-center border-r border-border bg-card px-3"
             >
-              <span className="tabular-timecode text-xs font-medium text-muted-foreground">
-                {formatTimecode(currentTimeMs)}
+              <span ref={timecodeRef} className="tabular-timecode text-xs font-medium text-muted-foreground">
+                {formatTimecode(getCurrentTimeMs())}
               </span>
             </div>
             <div
@@ -498,6 +525,22 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
                       const leftPx = (clip.startMs / 1000) * zoomPxPerSec;
                       const widthPx = Math.max(24, (clip.durationMs / 1000) * zoomPxPerSec);
                       const isSelected = clip.id === selectedClipId;
+                      const clipAsset = clip.assetId
+                        ? project.assets.find((a) => a.id === clip.assetId)
+                        : undefined;
+                      const isImageClip = clipAsset?.kind === "image";
+                      const imageThumbSrc = isImageClip
+                        ? clip.thumbnails[0] ??
+                          clipAsset.thumbnailDataUrl ??
+                          (isTauriRuntime() ? convertFileSrc(clipAsset.path) : clipAsset.path)
+                        : null;
+                      const clipThumbs =
+                        isImageClip && imageThumbSrc
+                          ? Array.from(
+                              { length: Math.max(1, Math.ceil(widthPx / 56)) },
+                              () => imageThumbSrc
+                            )
+                          : clip.thumbnails;
 
                       return (
                         <div
@@ -515,15 +558,15 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
                             isSelected && "ring-2 ring-ring z-10"
                           )}
                         >
-                          {/* Video thumbnail strip */}
-                          {clip.kind === "video" && clip.thumbnails.length > 0 && (
+                          {/* Video / Image thumbnail strip */}
+                          {clip.kind === "video" && clipThumbs.length > 0 && (
                             <div className="pointer-events-none absolute inset-0 flex overflow-hidden opacity-90">
-                              {clip.thumbnails.map((src, i) => (
+                              {clipThumbs.map((src, i) => (
                                 <img
                                   key={i}
                                   src={src}
                                   alt=""
-                                  className="h-full flex-1 object-cover border-r border-border/30 last:border-r-0"
+                                  className="h-full min-w-0 flex-1 object-cover border-r border-border/30 last:border-r-0"
                                   draggable={false}
                                 />
                               ))}
@@ -578,8 +621,12 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
 
           {/* Playhead line & handle */}
           <div
-            style={{ left: TRACK_HEADER_WIDTH + playheadX }}
-            className="pointer-events-none absolute top-0 bottom-0 z-30 w-[1.5px] bg-primary"
+            ref={playheadRef}
+            style={{
+              left: TRACK_HEADER_WIDTH,
+              transform: `translate3d(${(getCurrentTimeMs() / 1000) * zoomPxPerSec}px, 0, 0)`,
+            }}
+            className="pointer-events-none absolute top-0 bottom-0 z-30 w-[1.5px] bg-primary will-change-transform"
           >
             <div className="absolute top-0 -left-[5px] size-2.5 rotate-45 rounded-[1px] bg-primary" />
           </div>

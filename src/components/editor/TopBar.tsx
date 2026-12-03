@@ -18,15 +18,12 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { ExportPopover } from "@/components/editor/ExportDialog";
 import { Input } from "@/components/ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useEditor } from "@/store/editorStore";
 
-interface TopBarProps {
-  onOpenExport: () => void;
-}
-
-export function TopBar({ onOpenExport }: TopBarProps) {
+export function TopBar() {
   const {
     project,
     setProjectName,
@@ -154,16 +151,17 @@ export function TopBar({ onOpenExport }: TopBarProps) {
         <Tooltip>
           <TooltipTrigger asChild>
             <span>
-              <Button
-                variant="default"
-                size="sm"
-                className="h-7 px-3 text-xs font-medium"
-                disabled={!hasPlayableMedia}
-                onClick={onOpenExport}
-              >
-                <DownloadIcon data-icon="inline-start" />
-                Export
-              </Button>
+              <ExportPopover>
+                <Button
+                  variant="default"
+                  size="sm"
+                  className="h-7 px-3 text-xs font-medium"
+                  disabled={!hasPlayableMedia}
+                >
+                  <DownloadIcon data-icon="inline-start" />
+                  Export
+                </Button>
+              </ExportPopover>
             </span>
           </TooltipTrigger>
           {!hasPlayableMedia && (

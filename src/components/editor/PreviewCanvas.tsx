@@ -3,6 +3,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import {
   PauseIcon,
   PlayIcon,
+  RefreshCwIcon,
   RotateCcwIcon,
   ScissorsIcon,
   SkipBackIcon,
@@ -35,7 +36,8 @@ const ASPECT_RATIOS: { value: AspectRatio; label: string; ratio: number }[] = [
 export function PreviewCanvas() {
   const {
     project,
-    currentTimeMs,
+    getCurrentTimeMs,
+    subscribeCurrentTime,
     isPlaying,
     selectedClipId,
     hasPlayableMedia,
@@ -50,10 +52,36 @@ export function PreviewCanvas() {
   } = useEditor();
 
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const timecodeRef = useRef<HTMLSpanElement | null>(null);
   const [stageSize, setStageSize] = useState<{ width: number; height: number }>({
     width: 220,
     height: 391,
+  });
+  const [naturalSize, setNaturalSize] = useState<{
+    assetId: string;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [videoErrorAssetId, setVideoErrorAssetId] = useState<string | null>(null);
+  const [dragReadout, setDragReadout] = useState<string | null>(null);
+
+  const [activeVideoClipId, setActiveVideoClipId] = useState<string | null>(() => {
+    const t = getCurrentTimeMs();
+    return (
+      project.clips.find(
+        (c) => c.kind === "video" && t >= c.startMs && t < c.startMs + c.durationMs
+      )?.id ?? null
+    );
+  });
+  const [activeCaptionClipId, setActiveCaptionClipId] = useState<string | null>(() => {
+    const t = getCurrentTimeMs();
+    return (
+      project.clips.find(
+        (c) => c.kind === "captions" && t >= c.startMs && t < c.startMs + c.durationMs
+      )?.id ?? null
+    );
   });
 
   const targetRatio = useMemo(() => {
@@ -85,32 +113,20 @@ export function PreviewCanvas() {
     return () => observer.disconnect();
   }, [targetRatio]);
 
-  const activeVideoClip = useMemo(() => {
-    return (
-      project.clips.find(
-        (c) =>
-          c.kind === "video" &&
-          currentTimeMs >= c.startMs &&
-          currentTimeMs < c.startMs + c.durationMs
-      ) ?? null
-    );
-  }, [project.clips, currentTimeMs]);
+  const activeVideoClip = useMemo(
+    () => project.clips.find((c) => c.id === activeVideoClipId) ?? null,
+    [project.clips, activeVideoClipId]
+  );
 
   const activeVideoAsset = useMemo(() => {
     if (!activeVideoClip?.assetId) return null;
     return project.assets.find((a) => a.id === activeVideoClip.assetId) ?? null;
   }, [activeVideoClip, project.assets]);
 
-  const activeCaptionClip = useMemo(() => {
-    return (
-      project.clips.find(
-        (c) =>
-          c.kind === "captions" &&
-          currentTimeMs >= c.startMs &&
-          currentTimeMs < c.startMs + c.durationMs
-      ) ?? null
-    );
-  }, [project.clips, currentTimeMs]);
+  const activeCaptionClip = useMemo(
+    () => project.clips.find((c) => c.id === activeCaptionClipId) ?? null,
+    [project.clips, activeCaptionClipId]
+  );
 
   const videoTrack = useMemo(
     () => project.tracks.find((t) => t.kind === "video") ?? null,
@@ -123,34 +139,73 @@ export function PreviewCanvas() {
     return isTauriRuntime() ? convertFileSrc(activeVideoAsset.path) : activeVideoAsset.path;
   }, [activeVideoAsset]);
 
-  // Keep <video> synchronized with shared project clock
+  // Keep active clips, timecode text, and <video> synchronized without 60fps React re-renders
   useEffect(() => {
-    const vid = videoRef.current;
-    if (!vid || !activeVideoClip || !videoSrc || activeVideoAsset?.kind === "image") return;
-
-    const elapsedMs = currentTimeMs - activeVideoClip.startMs;
-    const desiredSec = (activeVideoClip.sourceStartMs + elapsedMs) / 1000;
-
-    if (Math.abs(vid.currentTime - desiredSec) > 0.14) {
-      vid.currentTime = desiredSec;
-    }
-
-    const trackAudible = videoTrack
-      ? anyTrackSolo
-        ? videoTrack.solo && !videoTrack.muted
-        : !videoTrack.muted
-      : true;
-    vid.muted = !trackAudible;
-    vid.volume = clamp((videoTrack?.volume ?? 100) / 100, 0, 1);
-
-    if (isPlaying) {
-      if (vid.paused) {
-        vid.play().catch(() => {});
+    const syncAtTime = (ms: number) => {
+      if (timecodeRef.current) {
+        timecodeRef.current.textContent = formatTimecode(ms);
       }
-    } else if (!vid.paused) {
-      vid.pause();
+
+      const nextVideo =
+        project.clips.find(
+          (c) => c.kind === "video" && ms >= c.startMs && ms < c.startMs + c.durationMs
+        ) ?? null;
+      const nextCaption =
+        project.clips.find(
+          (c) => c.kind === "captions" && ms >= c.startMs && ms < c.startMs + c.durationMs
+        ) ?? null;
+
+      const nextVideoId = nextVideo?.id ?? null;
+      const nextCaptionId = nextCaption?.id ?? null;
+      setActiveVideoClipId((prev) => (prev === nextVideoId ? prev : nextVideoId));
+      setActiveCaptionClipId((prev) => (prev === nextCaptionId ? prev : nextCaptionId));
+
+      const vid = videoRef.current;
+      if (!vid || !nextVideo || nextVideo.id !== activeVideoClip?.id || !videoSrc || activeVideoAsset?.kind === "image") {
+        return;
+      }
+
+      const elapsedMs = ms - nextVideo.startMs;
+      const desiredSec = (nextVideo.sourceStartMs + elapsedMs) / 1000;
+      const driftTolerance = isPlaying ? 0.35 : 0.04;
+
+      if (Math.abs(vid.currentTime - desiredSec) > driftTolerance) {
+        vid.currentTime = desiredSec;
+      }
+    };
+
+    const vid = videoRef.current;
+    if (vid && activeVideoClip && videoSrc && activeVideoAsset?.kind !== "image") {
+      const trackAudible = videoTrack
+        ? anyTrackSolo
+          ? videoTrack.solo && !videoTrack.muted
+          : !videoTrack.muted
+        : true;
+      vid.muted = !trackAudible;
+      vid.volume = clamp((videoTrack?.volume ?? 100) / 100, 0, 1);
+
+      if (isPlaying) {
+        if (vid.paused) {
+          vid.play().catch(() => {});
+        }
+      } else if (!vid.paused) {
+        vid.pause();
+      }
     }
-  }, [activeVideoClip, activeVideoAsset?.kind, videoSrc, currentTimeMs, isPlaying, videoTrack, anyTrackSolo]);
+
+    syncAtTime(getCurrentTimeMs());
+    return subscribeCurrentTime(syncAtTime);
+  }, [
+    project.clips,
+    activeVideoClip,
+    activeVideoAsset?.kind,
+    videoSrc,
+    isPlaying,
+    videoTrack,
+    anyTrackSolo,
+    getCurrentTimeMs,
+    subscribeCurrentTime,
+  ]);
 
   const selectedVisualClip =
     (activeVideoClip && activeVideoClip.id === selectedClipId && activeVideoClip) ||
@@ -159,6 +214,141 @@ export function PreviewCanvas() {
 
   const vp = activeVideoClip?.videoProps;
   const cp = activeCaptionClip?.captionProps;
+
+  const mediaBaseSize = useMemo(() => {
+    const assetW = activeVideoAsset?.width && activeVideoAsset.width > 0 ? activeVideoAsset.width : null;
+    const assetH = activeVideoAsset?.height && activeVideoAsset.height > 0 ? activeVideoAsset.height : null;
+    const matchedNatural =
+      naturalSize && naturalSize.assetId === activeVideoAsset?.id ? naturalSize : null;
+    const natW = matchedNatural?.width ?? assetW ?? stageSize.width;
+    const natH = matchedNatural?.height ?? assetH ?? stageSize.height;
+    const mediaRatio = natW > 0 && natH > 0 ? natW / natH : stageSize.width / stageSize.height;
+
+    let width = stageSize.width;
+    let height = width / mediaRatio;
+    if (height > stageSize.height) {
+      height = stageSize.height;
+      width = height * mediaRatio;
+    }
+    return { width, height };
+  }, [activeVideoAsset?.id, activeVideoAsset?.width, activeVideoAsset?.height, naturalSize, stageSize.width, stageSize.height]);
+
+  const getMediaCenter = (posX: number, posY: number) => {
+    const rect = stageRef.current?.getBoundingClientRect();
+    if (!rect) return { cx: 0, cy: 0 };
+    return {
+      cx: rect.left + rect.width / 2 + posX,
+      cy: rect.top + rect.height / 2 + posY,
+    };
+  };
+
+  const startMoveDrag = (e: React.MouseEvent) => {
+    if (!activeVideoClip || !vp || e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    selectClip(activeVideoClip.id);
+
+    const clipId = activeVideoClip.id;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origX = vp.positionX;
+    const origY = vp.positionY;
+    let latestX = origX;
+    let latestY = origY;
+    let moved = false;
+
+    const onMove = (ev: MouseEvent) => {
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (!moved && Math.hypot(dx, dy) < 2) return;
+      moved = true;
+      latestX = Math.round(origX + dx);
+      latestY = Math.round(origY + dy);
+      updateClipProps(clipId, { videoProps: { positionX: latestX, positionY: latestY } }, false);
+    };
+
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      if (moved) {
+        updateClipProps(clipId, { videoProps: { positionX: latestX, positionY: latestY } }, true);
+      }
+    };
+
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const startScaleDrag = (e: React.MouseEvent) => {
+    if (!activeVideoClip || !vp || e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+
+    const clipId = activeVideoClip.id;
+    const { cx, cy } = getMediaCenter(vp.positionX, vp.positionY);
+    const startDist = Math.max(12, Math.hypot(e.clientX - cx, e.clientY - cy));
+    const origScale = vp.scale;
+    let latestScale = origScale;
+
+    const onMove = (ev: MouseEvent) => {
+      const curDist = Math.hypot(ev.clientX - cx, ev.clientY - cy);
+      latestScale = clamp(Math.round(origScale * (curDist / startDist)), 10, 300);
+      setDragReadout(`${latestScale}%`);
+      updateClipProps(clipId, { videoProps: { scale: latestScale } }, false);
+    };
+
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      setDragReadout(null);
+      updateClipProps(clipId, { videoProps: { scale: latestScale } }, true);
+    };
+
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const startRotateDrag = (e: React.MouseEvent) => {
+    if (!activeVideoClip || !vp || e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+
+    const clipId = activeVideoClip.id;
+    const { cx, cy } = getMediaCenter(vp.positionX, vp.positionY);
+    const startAngle = (Math.atan2(e.clientY - cy, e.clientX - cx) * 180) / Math.PI;
+    const origRotation = vp.rotation;
+    let latestRotation = origRotation;
+
+    const onMove = (ev: MouseEvent) => {
+      const curAngle = (Math.atan2(ev.clientY - cy, ev.clientX - cx) * 180) / Math.PI;
+      let next = origRotation + (curAngle - startAngle);
+      while (next > 180) next -= 360;
+      while (next < -180) next += 360;
+      if (ev.shiftKey) {
+        next = Math.round(next / 15) * 15;
+      } else {
+        next = Math.round(next);
+      }
+      latestRotation = clamp(next, -180, 180);
+      setDragReadout(`${latestRotation}°`);
+      updateClipProps(clipId, { videoProps: { rotation: latestRotation } }, false);
+    };
+
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      setDragReadout(null);
+      updateClipProps(clipId, { videoProps: { rotation: latestRotation } }, true);
+    };
+
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const isVideoClipSelected = Boolean(activeVideoClip && selectedClipId === activeVideoClip.id);
+  const scaleFactor = (vp?.scale ?? 100) / 100;
+  const gizmoWidth = mediaBaseSize.width * scaleFactor;
+  const gizmoHeight = mediaBaseSize.height * scaleFactor;
 
   return (
     <section
@@ -263,56 +453,107 @@ export function PreviewCanvas() {
 
           {/* Aspect-ratio locked frame */}
           <div
+            ref={stageRef}
             style={{ width: stageSize.width, height: stageSize.height }}
-            className={cn(
-              "relative flex items-center justify-center overflow-hidden rounded-sm border border-border bg-card transition-shadow",
-              selectedVisualClip && "ring-2 ring-ring"
-            )}
+            className="relative flex items-center justify-center"
           >
-            {activeVideoClip && videoSrc ? (
-              activeVideoAsset?.kind === "image" ? (
-                <img
-                  src={videoSrc}
-                  alt={activeVideoAsset.name}
-                  draggable={false}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    selectClip(activeVideoClip.id);
-                  }}
-                  style={{
-                    opacity: clamp((vp?.opacity ?? 100) / 100, 0, 1),
-                    transform: `translate(${vp?.positionX ?? 0}px, ${vp?.positionY ?? 0}px) scale(${
-                      (vp?.scale ?? 100) / 100
-                    }) rotate(${vp?.rotation ?? 0}deg)`,
-                  }}
-                  className="size-full object-contain cursor-pointer"
-                />
+            {/* Clipped media & caption stage */}
+            <div
+              className={cn(
+                "relative flex size-full items-center justify-center overflow-hidden rounded-sm border border-border bg-card transition-shadow",
+                activeCaptionClip && selectedClipId === activeCaptionClip.id && "ring-2 ring-ring"
+              )}
+              onClick={(e) => {
+                if (e.target === e.currentTarget) {
+                  selectClip(null);
+                }
+              }}
+            >
+              {activeVideoClip && videoSrc ? (
+                activeVideoAsset?.kind === "image" ||
+                videoErrorAssetId === activeVideoAsset?.id ? (
+                  <img
+                    key={activeVideoAsset?.id ?? activeVideoClip.id}
+                    src={
+                      activeVideoAsset?.kind === "image"
+                        ? videoSrc
+                        : activeVideoAsset?.thumbnailDataUrl ?? videoSrc
+                    }
+                    alt={activeVideoAsset?.name ?? activeVideoClip.name}
+                    draggable={false}
+                    onLoad={(e) => {
+                      const img = e.currentTarget;
+                      if (activeVideoAsset && img.naturalWidth > 0 && img.naturalHeight > 0) {
+                        setNaturalSize({
+                          assetId: activeVideoAsset.id,
+                          width: img.naturalWidth,
+                          height: img.naturalHeight,
+                        });
+                      }
+                    }}
+                    onMouseDown={startMoveDrag}
+                    style={{
+                      width: mediaBaseSize.width,
+                      height: mediaBaseSize.height,
+                      opacity: clamp((vp?.opacity ?? 100) / 100, 0, 1),
+                      transform: `translate(${vp?.positionX ?? 0}px, ${vp?.positionY ?? 0}px) scale(${
+                        (vp?.scale ?? 100) / 100
+                      }) rotate(${vp?.rotation ?? 0}deg)`,
+                    }}
+                    className="shrink-0 object-contain cursor-move"
+                  />
+                ) : (
+                  <video
+                    key={activeVideoAsset?.id ?? activeVideoClip.id}
+                    ref={videoRef}
+                    src={videoSrc}
+                    poster={activeVideoAsset?.thumbnailDataUrl ?? undefined}
+                    playsInline
+                    preload="auto"
+                    onLoadedMetadata={(e) => {
+                      const vid = e.currentTarget;
+                      if (activeVideoAsset && vid.videoWidth > 0 && vid.videoHeight > 0) {
+                        setNaturalSize({
+                          assetId: activeVideoAsset.id,
+                          width: vid.videoWidth,
+                          height: vid.videoHeight,
+                        });
+                      }
+                      const desiredSec =
+                        (activeVideoClip.sourceStartMs +
+                          Math.max(0, getCurrentTimeMs() - activeVideoClip.startMs)) /
+                        1000;
+                      if (Math.abs(vid.currentTime - desiredSec) > 0.04) {
+                        vid.currentTime = desiredSec;
+                      }
+                      if (isPlaying && vid.paused) {
+                        vid.play().catch(() => {});
+                      }
+                    }}
+                    onError={() => {
+                      if (activeVideoAsset) {
+                        setVideoErrorAssetId(activeVideoAsset.id);
+                      }
+                    }}
+                    onMouseDown={startMoveDrag}
+                    style={{
+                      width: mediaBaseSize.width,
+                      height: mediaBaseSize.height,
+                      opacity: clamp((vp?.opacity ?? 100) / 100, 0, 1),
+                      transform: `translate(${vp?.positionX ?? 0}px, ${vp?.positionY ?? 0}px) scale(${
+                        (vp?.scale ?? 100) / 100
+                      }) rotate(${vp?.rotation ?? 0}deg)`,
+                    }}
+                    className="shrink-0 object-contain cursor-move"
+                  />
+                )
               ) : (
-                <video
-                  ref={videoRef}
-                  src={videoSrc}
-                  playsInline
-                  preload="auto"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    selectClip(activeVideoClip.id);
-                  }}
-                  style={{
-                    opacity: clamp((vp?.opacity ?? 100) / 100, 0, 1),
-                    transform: `translate(${vp?.positionX ?? 0}px, ${vp?.positionY ?? 0}px) scale(${
-                      (vp?.scale ?? 100) / 100
-                    }) rotate(${vp?.rotation ?? 0}deg)`,
-                  }}
-                  className="size-full object-contain cursor-pointer"
-                />
-              )
-            ) : (
-              <div className="flex flex-col items-center justify-center gap-1 px-4 text-center">
-                <span className="text-xs font-medium text-muted-foreground">No media</span>
-              </div>
-            )}
+                <div className="flex flex-col items-center justify-center gap-1 px-4 text-center">
+                  <span className="text-xs font-medium text-muted-foreground">No media</span>
+                </div>
+              )}
 
-            {/* Caption overlay */}
+              {/* Caption overlay */}
             {activeCaptionClip && cp && (
               <div
                 onClick={(e) => {
@@ -369,6 +610,72 @@ export function PreviewCanvas() {
                 {cp.text}
               </div>
             )}
+            </div>
+
+            {/* Direct transform gizmo (scale corners, move interior, rotate bottom handle) */}
+            {activeVideoClip && videoSrc && isVideoClipSelected && vp && (
+              <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
+                <div
+                  style={{
+                    width: gizmoWidth,
+                    height: gizmoHeight,
+                    transform: `translate(${vp.positionX}px, ${vp.positionY}px) rotate(${vp.rotation}deg)`,
+                  }}
+                  className="pointer-events-auto relative border-2 border-cyan-400 cursor-move"
+                  onMouseDown={startMoveDrag}
+                >
+                  {/* Top-left scale handle */}
+                  <div
+                    role="slider"
+                    aria-label="Scale top left"
+                    aria-valuenow={Math.round(vp.scale)}
+                    onMouseDown={startScaleDrag}
+                    className="absolute -top-1.5 -left-1.5 size-3 rounded-full border border-slate-400 bg-white shadow-sm cursor-nwse-resize"
+                  />
+                  {/* Top-right scale handle */}
+                  <div
+                    role="slider"
+                    aria-label="Scale top right"
+                    aria-valuenow={Math.round(vp.scale)}
+                    onMouseDown={startScaleDrag}
+                    className="absolute -top-1.5 -right-1.5 size-3 rounded-full border border-slate-400 bg-white shadow-sm cursor-nesw-resize"
+                  />
+                  {/* Bottom-left scale handle */}
+                  <div
+                    role="slider"
+                    aria-label="Scale bottom left"
+                    aria-valuenow={Math.round(vp.scale)}
+                    onMouseDown={startScaleDrag}
+                    className="absolute -bottom-1.5 -left-1.5 size-3 rounded-full border border-slate-400 bg-white shadow-sm cursor-nesw-resize"
+                  />
+                  {/* Bottom-right scale handle */}
+                  <div
+                    role="slider"
+                    aria-label="Scale bottom right"
+                    aria-valuenow={Math.round(vp.scale)}
+                    onMouseDown={startScaleDrag}
+                    className="absolute -right-1.5 -bottom-1.5 size-3 rounded-full border border-slate-400 bg-white shadow-sm cursor-nwse-resize"
+                  />
+
+                  {/* Bottom rotate handle */}
+                  <button
+                    type="button"
+                    aria-label="Rotate media"
+                    onMouseDown={startRotateDrag}
+                    className="absolute -bottom-9 left-1/2 flex size-6 -translate-x-1/2 items-center justify-center rounded-full border border-slate-300 bg-white text-slate-700 shadow-md hover:bg-slate-50 cursor-grab active:cursor-grabbing"
+                  >
+                    <RefreshCwIcon className="size-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Live transform readout badge during scale/rotate */}
+            {dragReadout && (
+              <div className="pointer-events-none absolute top-2 left-1/2 z-30 -translate-x-1/2 rounded bg-foreground/85 px-2 py-0.5 text-[11px] font-medium text-background shadow">
+                {dragReadout}
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -408,7 +715,7 @@ export function PreviewCanvas() {
         </Tooltip>
 
         <div className="tabular-timecode flex items-center gap-1 text-xs font-medium text-foreground">
-          <span>{formatTimecode(currentTimeMs)}</span>
+          <span ref={timecodeRef}>{formatTimecode(getCurrentTimeMs())}</span>
           <span className="text-muted-foreground">/</span>
           <span className="text-muted-foreground">{formatTimecode(totalDurationMs)}</span>
         </div>

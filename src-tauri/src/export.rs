@@ -1,13 +1,259 @@
 use crate::error::{AppError, ErrorCode};
-use crate::types::{ExportRequest, ExportStatusResponse};
+use crate::media::resolve_binary;
+use crate::types::{
+    AspectRatio, CaptionAlignment, CaptionClipProps, ExportRequest, ExportStatusResponse,
+    MediaKind, TimelineClip, TrackKind,
+};
 use crate::validation::validate_project;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use uuid::Uuid;
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn hidden_ffmpeg() -> Command {
+    let mut cmd = Command::new(resolve_binary("ffmpeg"));
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
 
 #[tauri::command]
 pub fn get_export_status() -> ExportStatusResponse {
     ExportStatusResponse {
-        implemented: false,
-        status_message: "Video rendering is not yet implemented in this build. Export settings are validated, and full FFmpeg timeline compositing will be enabled in a future release.".to_string(),
+        implemented: true,
+        status_message:
+            "FFmpeg timeline compositing and audio/video muxing are ready (MP4 & MOV)."
+                .to_string(),
         supported_formats: vec!["mp4".to_string(), "mov".to_string()],
+    }
+}
+
+fn resolve_dimensions(aspect_ratio: AspectRatio, resolution: &str) -> (u32, u32) {
+    let short_side: u32 = match resolution.trim().to_ascii_lowercase().as_str() {
+        "720p" => 720,
+        "4k" | "2160p" => 2160,
+        _ => 1080,
+    };
+
+    let (w, h) = match aspect_ratio {
+        AspectRatio::Portrait9x16 => (short_side, (short_side * 16) / 9),
+        AspectRatio::Landscape16x9 => ((short_side * 16) / 9, short_side),
+        AspectRatio::Square1x1 => (short_side, short_side),
+        AspectRatio::Standard4x3 => ((short_side * 4) / 3, short_side),
+    };
+
+    // libx264 + yuv420p requires even width and height
+    ((w / 2) * 2, (h / 2) * 2)
+}
+
+fn escape_ffmpeg_filter_path(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    s.replace(':', "\\:").replace('\'', "\\'")
+}
+
+fn hex_to_ass_color(hex: &str, opacity_pct: f64) -> String {
+    let clean = hex.trim().trim_start_matches('#');
+    let (r, g, b) = if clean.len() >= 6 {
+        let r = u8::from_str_radix(&clean[0..2], 16).unwrap_or(255);
+        let g = u8::from_str_radix(&clean[2..4], 16).unwrap_or(255);
+        let b = u8::from_str_radix(&clean[4..6], 16).unwrap_or(255);
+        (r, g, b)
+    } else {
+        (255, 255, 255)
+    };
+    let alpha_norm = 1.0 - (opacity_pct.clamp(0.0, 100.0) / 100.0);
+    let a = (alpha_norm * 255.0).round().clamp(0.0, 255.0) as u8;
+    format!("&H{:02X}{:02X}{:02X}{:02X}", a, b, g, r)
+}
+
+fn format_ass_time(ms: i64) -> String {
+    let clamped = ms.max(0);
+    let cs_total = clamped / 10;
+    let cs = cs_total % 100;
+    let total_secs = cs_total / 100;
+    let secs = total_secs % 60;
+    let mins = (total_secs / 60) % 60;
+    let hours = total_secs / 3600;
+    format!("{}:{:02}:{:02}.{:02}", hours, mins, secs, cs)
+}
+
+fn escape_ass_text(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('{', "\\{")
+        .replace('}', "\\}")
+        .replace("\r\n", "\\N")
+        .replace('\n', "\\N")
+}
+
+fn build_ass_subtitles(
+    caption_clips: &[&TimelineClip],
+    out_w: u32,
+    out_h: u32,
+    coord_scale: f64,
+) -> String {
+    let mut ass = String::new();
+    let _ = writeln!(ass, "[Script Info]");
+    let _ = writeln!(ass, "ScriptType: v4.00+");
+    let _ = writeln!(ass, "PlayResX: {}", out_w);
+    let _ = writeln!(ass, "PlayResY: {}", out_h);
+    let _ = writeln!(ass, "ScaledBorderAndShadow: yes");
+    let _ = writeln!(ass);
+    let _ = writeln!(ass, "[V4+ Styles]");
+    let _ = writeln!(
+        ass,
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding"
+    );
+    let _ = writeln!(
+        ass,
+        "Style: Default,Inter,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,24,24,36,1"
+    );
+    let _ = writeln!(ass);
+    let _ = writeln!(ass, "[Events]");
+    let _ = writeln!(
+        ass,
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
+    );
+
+    let default_margin_v = (24.0 * coord_scale).round();
+
+    for (idx, clip) in caption_clips.iter().enumerate() {
+        let Some(cp) = clip.caption_props.as_ref() else {
+            continue;
+        };
+        let raw_text = if cp.uppercase {
+            cp.text.to_uppercase()
+        } else {
+            cp.text.clone()
+        };
+        let escaped = escape_ass_text(raw_text.trim());
+        if escaped.is_empty() {
+            continue;
+        }
+
+        let start = format_ass_time(clip.start_ms);
+        let end = format_ass_time(clip.start_ms + clip.duration_ms);
+        let tags = build_ass_override_tags(cp, out_w, out_h, coord_scale, default_margin_v);
+        let _ = writeln!(
+            ass,
+            "Dialogue: {},{},{},Default,,0,0,0,,{{{}}}{}",
+            idx, start, end, tags, escaped
+        );
+    }
+
+    ass
+}
+
+fn build_ass_override_tags(
+    cp: &CaptionClipProps,
+    out_w: u32,
+    out_h: u32,
+    coord_scale: f64,
+    default_margin_v: f64,
+) -> String {
+    let mut tags = String::new();
+
+    let align_num = match cp.alignment {
+        CaptionAlignment::Left => 1,
+        CaptionAlignment::Center => 2,
+        CaptionAlignment::Right => 3,
+    };
+    let _ = write!(tags, "\\an{}", align_num);
+
+    let font_name = if cp.font_family.trim().is_empty() {
+        "Inter"
+    } else {
+        cp.font_family.trim()
+    };
+    let font_size = ((cp.font_size as f64) * coord_scale).max(12.0).round() as u32;
+    let _ = write!(tags, "\\fn{}\\fs{}", font_name, font_size);
+    let _ = write!(
+        tags,
+        "\\b{}\\i{}\\u{}",
+        if cp.bold { 1 } else { 0 },
+        if cp.italic { 1 } else { 0 },
+        if cp.underline { 1 } else { 0 }
+    );
+
+    let primary = hex_to_ass_color(&cp.fill_color, cp.opacity);
+    let _ = write!(tags, "\\1c{}", primary);
+
+    if let Some(stroke) = cp.stroke_color.as_deref().filter(|s| !s.trim().is_empty()) {
+        let outline_col = hex_to_ass_color(stroke, cp.opacity);
+        let outline_w = (cp.stroke_width as f64) * coord_scale * 0.6;
+        let _ = write!(tags, "\\3c{}\\bord{:.1}", outline_col, outline_w);
+    } else {
+        let _ = write!(tags, "\\bord0");
+    }
+
+    if let Some(bg) = cp.background_color.as_deref().filter(|s| !s.trim().is_empty()) {
+        if cp.background_opacity > 0.5 {
+            let bg_col = hex_to_ass_color(bg, cp.background_opacity);
+            let _ = write!(tags, "\\4c{}\\shad{:.1}", bg_col, 4.0 * coord_scale);
+        } else {
+            let _ = write!(tags, "\\shad0");
+        }
+    } else if let Some(shadow) = cp.shadow_color.as_deref().filter(|s| !s.trim().is_empty()) {
+        let shad_col = hex_to_ass_color(shadow, cp.shadow_opacity);
+        let shad_dist = cp.shadow_distance * coord_scale * 0.35;
+        let _ = write!(tags, "\\4c{}\\shad{:.1}", shad_col, shad_dist);
+    } else {
+        let _ = write!(tags, "\\shad0");
+    }
+
+    if cp.glow {
+        let _ = write!(tags, "\\blur3");
+    }
+
+    if (cp.scale - 100.0).abs() > 0.1 {
+        let sc = cp.scale.clamp(10.0, 300.0);
+        let _ = write!(tags, "\\fscx{:.0}\\fscy{:.0}", sc, sc);
+    }
+
+    if cp.rotation.abs() > 0.1 {
+        let _ = write!(tags, "\\frz{:.1}", -cp.rotation);
+    }
+
+    if cp.position_x.abs() > 0.1 || cp.position_y.abs() > 0.1 {
+        let base_x = match cp.alignment {
+            CaptionAlignment::Left => 24.0 * coord_scale,
+            CaptionAlignment::Center => (out_w as f64) / 2.0,
+            CaptionAlignment::Right => (out_w as f64) - 24.0 * coord_scale,
+        };
+        let pos_x = base_x + cp.position_x * coord_scale;
+        let pos_y = (out_h as f64) - default_margin_v + cp.position_y * coord_scale;
+        let _ = write!(tags, "\\pos({:.1},{:.1})", pos_x, pos_y);
+    }
+
+    tags
+}
+
+fn build_atempo_chain(speed: f64) -> String {
+    let mut remaining = speed.clamp(0.2, 4.0);
+    let mut parts = Vec::new();
+    while remaining > 2.0 {
+        parts.push("atempo=2.0".to_string());
+        remaining /= 2.0;
+    }
+    while remaining < 0.5 {
+        parts.push("atempo=0.5".to_string());
+        remaining /= 0.5;
+    }
+    parts.push(format!("atempo={:.4}", remaining));
+    parts.join(",")
+}
+
+struct TempCleanup(PathBuf);
+
+impl Drop for TempCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -15,7 +261,8 @@ pub fn get_export_status() -> ExportStatusResponse {
 pub fn export_project(request: ExportRequest) -> Result<(), AppError> {
     validate_project(&request.project)?;
 
-    if request.output_path.trim().is_empty() {
+    let out_path_str = request.output_path.trim();
+    if out_path_str.is_empty() {
         return Err(AppError::validation("Export output path cannot be empty."));
     }
 
@@ -26,12 +273,403 @@ pub fn export_project(request: ExportRequest) -> Result<(), AppError> {
     }
 
     if request.settings.fps == 0 || request.settings.fps > 120 {
-        return Err(AppError::validation("Frame rate must be between 1 and 120 fps."));
+        return Err(AppError::validation(
+            "Frame rate must be between 1 and 120 fps.",
+        ));
     }
 
-    Err(AppError::new(
-        ErrorCode::ExportNotImplemented,
-        "Video rendering is not yet implemented.",
-        Some("Export settings and project data passed validation, but the rendering pipeline is not yet enabled.".to_string()),
-    ))
+    let format_lower = request.settings.format.trim().to_ascii_lowercase();
+    if format_lower != "mp4" && format_lower != "mov" && format_lower != "gif" {
+        return Err(AppError::validation(
+            "Export format must be 'mp4', 'mov', or 'gif'.",
+        ));
+    }
+
+    let total_duration_ms = request
+        .project
+        .clips
+        .iter()
+        .map(|c| c.start_ms + c.duration_ms)
+        .max()
+        .unwrap_or(0);
+    if total_duration_ms <= 0 {
+        return Err(AppError::validation("Timeline duration must be greater than 0."));
+    }
+    let total_sec = (total_duration_ms as f64) / 1000.0;
+
+    let (out_w, out_h) = resolve_dimensions(
+        request.project.aspect_ratio,
+        &request.settings.resolution,
+    );
+    let coord_scale = (out_w.min(out_h) as f64) / 360.0;
+    let fps = request.settings.fps;
+
+    let work_dir = std::env::temp_dir().join(format!("cutline_export_{}", Uuid::new_v4()));
+    fs::create_dir_all(&work_dir).map_err(|e| {
+        AppError::new(
+            ErrorCode::InternalError,
+            "Failed to create temporary export directory.",
+            Some(e.to_string()),
+        )
+    })?;
+    let _cleanup = TempCleanup(work_dir.clone());
+
+    let any_solo = request.project.tracks.iter().any(|t| t.solo);
+    let track_audible = |track_id: &str| -> (bool, f64) {
+        let Some(track) = request.project.tracks.iter().find(|t| t.id == track_id) else {
+            return (true, 1.0);
+        };
+        let audible = if any_solo {
+            track.solo && !track.muted
+        } else {
+            !track.muted
+        };
+        (audible, (track.volume / 100.0).clamp(0.0, 2.0))
+    };
+
+    let mut visual_clips: Vec<&TimelineClip> = request
+        .project
+        .clips
+        .iter()
+        .filter(|c| c.kind == TrackKind::Video && c.asset_id.is_some())
+        .collect();
+    visual_clips.sort_by_key(|c| c.start_ms);
+
+    let mut audio_clips: Vec<&TimelineClip> = request
+        .project
+        .clips
+        .iter()
+        .filter(|c| c.kind == TrackKind::Audio && c.asset_id.is_some())
+        .collect();
+    audio_clips.sort_by_key(|c| c.start_ms);
+
+    let mut caption_clips: Vec<&TimelineClip> = request
+        .project
+        .clips
+        .iter()
+        .filter(|c| c.kind == TrackKind::Captions && c.caption_props.is_some())
+        .collect();
+    caption_clips.sort_by_key(|c| c.start_ms);
+
+    let mut ffmpeg_args: Vec<String> = vec!["-y".to_string()];
+    let mut filter_lines: Vec<String> = Vec::new();
+    let mut input_idx: usize = 0;
+
+    // 1. Base black canvas
+    filter_lines.push(format!(
+        "color=c=black:s={}x{}:r={}:d={:.3}[vbase]",
+        out_w, out_h, fps, total_sec
+    ));
+    let mut last_video_label = "vbase".to_string();
+
+    // 2. Visual clips (video + image) + embedded video audio
+    let mut audio_mix_labels: Vec<String> = Vec::new();
+
+    for (idx, clip) in visual_clips.iter().enumerate() {
+        let Some(asset_id) = clip.asset_id.as_deref() else {
+            continue;
+        };
+        let Some(asset) = request.project.assets.iter().find(|a| a.id == asset_id) else {
+            return Err(AppError::validation(format!(
+                "Missing media asset for clip '{}'.",
+                clip.name
+            )));
+        };
+        if !Path::new(&asset.path).is_file() {
+            return Err(AppError::new(
+                ErrorCode::FileNotFound,
+                format!("Media file not found: {}", asset.path),
+                None,
+            ));
+        }
+
+        let start_sec = (clip.start_ms as f64) / 1000.0;
+        let dur_sec = (clip.duration_ms as f64) / 1000.0;
+        let end_sec = start_sec + dur_sec;
+        let source_start_sec = (clip.source_start_ms as f64) / 1000.0;
+
+        let cur_in = input_idx;
+        input_idx += 1;
+
+        match asset.kind {
+            MediaKind::Image => {
+                ffmpeg_args.push("-loop".to_string());
+                ffmpeg_args.push("1".to_string());
+                ffmpeg_args.push("-t".to_string());
+                ffmpeg_args.push(format!("{:.3}", dur_sec));
+                ffmpeg_args.push("-i".to_string());
+                ffmpeg_args.push(asset.path.clone());
+            }
+            MediaKind::Video => {
+                ffmpeg_args.push("-ss".to_string());
+                ffmpeg_args.push(format!("{:.3}", source_start_sec));
+                ffmpeg_args.push("-t".to_string());
+                ffmpeg_args.push(format!("{:.3}", dur_sec));
+                ffmpeg_args.push("-i".to_string());
+                ffmpeg_args.push(asset.path.clone());
+            }
+            MediaKind::Audio => continue,
+        }
+
+        let vp = clip.video_props.clone().unwrap_or_default();
+        let scale_factor = (vp.scale / 100.0).clamp(0.1, 3.0);
+        let opacity = (vp.opacity / 100.0).clamp(0.0, 1.0);
+        let dx = vp.position_x * coord_scale;
+        let dy = vp.position_y * coord_scale;
+
+        let mut vchain = format!(
+            "[{}:v]scale=w='max(2,trunc(iw*min({}/iw,{}/ih)*{:.4}/2)*2)':h='max(2,trunc(ih*min({}/iw,{}/ih)*{:.4}/2)*2)':flags=lanczos,format=rgba",
+            cur_in, out_w, out_h, scale_factor, out_w, out_h, scale_factor
+        );
+
+        if opacity < 0.999 {
+            let _ = write!(vchain, ",colorchannelmixer=aa={:.3}", opacity);
+        }
+
+        if vp.rotation.abs() > 0.01 {
+            let rad = vp.rotation.to_radians();
+            let _ = write!(
+                vchain,
+                ",rotate={:.6}:c=none:ow=rotw({:.6}):oh=roth({:.6})",
+                rad, rad, rad
+            );
+        }
+
+        let clip_label = format!("vclip_{}", idx);
+        let _ = write!(
+            vchain,
+            ",fps={},setpts=PTS-STARTPTS+{:.3}/TB[{}]",
+            fps, start_sec, clip_label
+        );
+        filter_lines.push(vchain);
+
+        let next_label = format!("vcomp_{}", idx);
+        filter_lines.push(format!(
+            "[{}][{}]overlay=x='(W-w)/2+{:.1}':y='(H-h)/2+{:.1}':enable='between(t,{:.3},{:.3})':eof_action=pass[{}]",
+            last_video_label, clip_label, dx, dy, start_sec, end_sec, next_label
+        ));
+        last_video_label = next_label;
+
+        if asset.kind == MediaKind::Video && asset.has_audio {
+            let (audible, track_vol) = track_audible(&clip.track_id);
+            if audible && track_vol > 0.001 {
+                let a_label = format!("vaud_{}", idx);
+                filter_lines.push(format!(
+                    "[{}:a]atrim=0:{:.3},asetpts=PTS-STARTPTS,volume={:.3},adelay={}|{},aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[{}]",
+                    cur_in, dur_sec, track_vol, clip.start_ms, clip.start_ms, a_label
+                ));
+                audio_mix_labels.push(format!("[{}]", a_label));
+            }
+        }
+    }
+
+    // 3. Caption burn-in via ASS subtitles
+    if !caption_clips.is_empty() {
+        let ass_content = build_ass_subtitles(&caption_clips, out_w, out_h, coord_scale);
+        let ass_path = work_dir.join("captions.ass");
+        fs::write(&ass_path, ass_content).map_err(|e| {
+            AppError::new(
+                ErrorCode::InternalError,
+                "Failed to write temporary ASS subtitle file.",
+                Some(e.to_string()),
+            )
+        })?;
+        let escaped_ass = escape_ffmpeg_filter_path(&ass_path);
+        let captioned_label = "vcap".to_string();
+        filter_lines.push(format!(
+            "[{}]ass='{}'[{}]",
+            last_video_label, escaped_ass, captioned_label
+        ));
+        last_video_label = captioned_label;
+    }
+
+    // Finalize pixel format for H.264 muxing or GIF palette
+    if format_lower == "gif" {
+        filter_lines.push(format!(
+            "[{}]split[vgif0][vgif1];[vgif0]palettegen[vpal];[vgif1][vpal]paletteuse[vout]",
+            last_video_label
+        ));
+    } else {
+        filter_lines.push(format!("[{}]format=yuv420p[vout]", last_video_label));
+    }
+
+    // 4. Dedicated Audio clips
+    for (idx, clip) in audio_clips.iter().enumerate() {
+        let (audible, track_vol) = track_audible(&clip.track_id);
+        if !audible {
+            continue;
+        }
+        let Some(asset_id) = clip.asset_id.as_deref() else {
+            continue;
+        };
+        let Some(asset) = request.project.assets.iter().find(|a| a.id == asset_id) else {
+            return Err(AppError::validation(format!(
+                "Missing audio asset for clip '{}'.",
+                clip.name
+            )));
+        };
+        if !Path::new(&asset.path).is_file() {
+            return Err(AppError::new(
+                ErrorCode::FileNotFound,
+                format!("Audio file not found: {}", asset.path),
+                None,
+            ));
+        }
+
+        let ap = clip.audio_props.clone().unwrap_or_default();
+        let speed = ap.speed.clamp(0.2, 4.0);
+        let clip_vol = (ap.volume / 100.0).clamp(0.0, 2.0);
+        let eff_vol = (track_vol * clip_vol).clamp(0.0, 2.0);
+        if eff_vol <= 0.001 {
+            continue;
+        }
+
+        let source_start_sec = (clip.source_start_ms as f64) / 1000.0;
+        let dur_sec = (clip.duration_ms as f64) / 1000.0;
+        let source_span_sec = dur_sec * speed;
+
+        let cur_in = input_idx;
+        input_idx += 1;
+
+        ffmpeg_args.push("-ss".to_string());
+        ffmpeg_args.push(format!("{:.3}", source_start_sec));
+        ffmpeg_args.push("-i".to_string());
+        ffmpeg_args.push(asset.path.clone());
+
+        let mut achain = format!(
+            "[{}:a]atrim=0:{:.3},asetpts=PTS-STARTPTS",
+            cur_in, source_span_sec
+        );
+        if (speed - 1.0).abs() > 0.01 {
+            let _ = write!(achain, ",{}", build_atempo_chain(speed));
+        }
+        if ap.fade_in_ms > 0 {
+            let fade_in_sec = ((ap.fade_in_ms as f64) / 1000.0).min(dur_sec);
+            let _ = write!(achain, ",afade=t=in:st=0:d={:.3}", fade_in_sec);
+        }
+        if ap.fade_out_ms > 0 {
+            let fade_out_sec = ((ap.fade_out_ms as f64) / 1000.0).min(dur_sec);
+            let fade_out_start = (dur_sec - fade_out_sec).max(0.0);
+            let _ = write!(
+                achain,
+                ",afade=t=out:st={:.3}:d={:.3}",
+                fade_out_start, fade_out_sec
+            );
+        }
+        let a_label = format!("aud_{}", idx);
+        let _ = write!(
+            achain,
+            ",volume={:.3},adelay={}|{},aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[{}]",
+            eff_vol, clip.start_ms, clip.start_ms, a_label
+        );
+        filter_lines.push(achain);
+        audio_mix_labels.push(format!("[{}]", a_label));
+    }
+
+    // 5. Audio mixdown -> [aout]
+    if audio_mix_labels.is_empty() {
+        filter_lines.push(format!(
+            "anullsrc=r=48000:cl=stereo,atrim=0:{:.3}[aout]",
+            total_sec
+        ));
+    } else if audio_mix_labels.len() == 1 {
+        let single = audio_mix_labels[0].trim_matches(|c| c == '[' || c == ']');
+        filter_lines.push(format!(
+            "[{}]apad=whole_dur={:.3}[aout]",
+            single, total_sec
+        ));
+    } else {
+        filter_lines.push(format!(
+            "{}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,apad=whole_dur={:.3}[aout]",
+            audio_mix_labels.join(""),
+            audio_mix_labels.len(),
+            total_sec
+        ));
+    }
+
+    let filter_script_path = work_dir.join("filter_complex.txt");
+    fs::write(&filter_script_path, filter_lines.join(";\n")).map_err(|e| {
+        AppError::new(
+            ErrorCode::InternalError,
+            "Failed to write FFmpeg filtergraph script.",
+            Some(e.to_string()),
+        )
+    })?;
+
+    // 6. Muxing [vout] + [aout] into target container
+    let (crf, preset, audio_bitrate) = match request.settings.quality.trim().to_ascii_lowercase().as_str() {
+        "draft" => ("28", "veryfast", "128k"),
+        "medium" => ("23", "medium", "192k"),
+        _ => ("18", "slow", "256k"),
+    };
+
+    if let Some(parent) = Path::new(out_path_str).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+
+    if format_lower == "gif" {
+        ffmpeg_args.extend([
+            "-/filter_complex".to_string(),
+            filter_script_path.to_string_lossy().to_string(),
+            "-map".to_string(),
+            "[vout]".to_string(),
+            "-t".to_string(),
+            format!("{:.3}", total_sec),
+            "-loop".to_string(),
+            "0".to_string(),
+        ]);
+    } else {
+        ffmpeg_args.extend([
+            "-/filter_complex".to_string(),
+            filter_script_path.to_string_lossy().to_string(),
+            "-map".to_string(),
+            "[vout]".to_string(),
+            "-map".to_string(),
+            "[aout]".to_string(),
+            "-t".to_string(),
+            format!("{:.3}", total_sec),
+            "-c:v".to_string(),
+            "libx264".to_string(),
+            "-preset".to_string(),
+            preset.to_string(),
+            "-crf".to_string(),
+            crf.to_string(),
+            "-c:a".to_string(),
+            "aac".to_string(),
+            "-b:a".to_string(),
+            audio_bitrate.to_string(),
+            "-ar".to_string(),
+            "48000".to_string(),
+            "-ac".to_string(),
+            "2".to_string(),
+        ]);
+
+        if format_lower == "mp4" {
+            ffmpeg_args.push("-movflags".to_string());
+            ffmpeg_args.push("+faststart".to_string());
+        }
+    }
+
+    ffmpeg_args.push(out_path_str.to_string());
+
+    let output = hidden_ffmpeg().args(&ffmpeg_args).output().map_err(|e| {
+        AppError::new(
+            ErrorCode::InternalError,
+            "Failed to execute FFmpeg for export.",
+            Some(e.to_string()),
+        )
+    })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        return Err(AppError::new(
+            ErrorCode::InternalError,
+            "FFmpeg export and muxing failed.",
+            Some(stderr),
+        ));
+    }
+
+    Ok(())
 }

@@ -6,12 +6,17 @@ import type { GenerateThumbnailsRequest } from "@/bindings/GenerateThumbnailsReq
 import type { GenerateThumbnailsResponse } from "@/bindings/GenerateThumbnailsResponse";
 import type { GetWaveformRequest } from "@/bindings/GetWaveformRequest";
 import type { GetWaveformResponse } from "@/bindings/GetWaveformResponse";
+import type { ImportCaptionsRequest } from "@/bindings/ImportCaptionsRequest";
+import type { ImportCaptionsResponse } from "@/bindings/ImportCaptionsResponse";
 import type { ImportMediaRequest } from "@/bindings/ImportMediaRequest";
 import type { ImportMediaResponse } from "@/bindings/ImportMediaResponse";
+import type { ListTtsVoicesResponse } from "@/bindings/ListTtsVoicesResponse";
 import type { NewProjectRequest } from "@/bindings/NewProjectRequest";
 import type { OpenProjectRequest } from "@/bindings/OpenProjectRequest";
 import type { ProjectDocument } from "@/bindings/ProjectDocument";
 import type { SaveProjectRequest } from "@/bindings/SaveProjectRequest";
+import type { SynthesizeSpeechRequest } from "@/bindings/SynthesizeSpeechRequest";
+import type { SynthesizeSpeechResponse } from "@/bindings/SynthesizeSpeechResponse";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -116,6 +121,18 @@ export const commands = {
 
   async getAudioWaveform(request: GetWaveformRequest): Promise<GetWaveformResponse> {
     return invokeTyped<GetWaveformResponse>("get_audio_waveform", { request });
+  },
+
+  async importCaptions(request: ImportCaptionsRequest): Promise<ImportCaptionsResponse> {
+    return invokeTyped<ImportCaptionsResponse>("import_captions", { request });
+  },
+
+  async listTtsVoices(): Promise<ListTtsVoicesResponse> {
+    return invokeTyped<ListTtsVoicesResponse>("list_tts_voices");
+  },
+
+  async synthesizeSpeech(request: SynthesizeSpeechRequest): Promise<SynthesizeSpeechResponse> {
+    return invokeTyped<SynthesizeSpeechResponse>("synthesize_speech", { request });
   },
 
   async getExportStatus(): Promise<ExportStatusResponse> {

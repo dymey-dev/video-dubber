@@ -1,7 +1,9 @@
+pub mod captions;
 pub mod error;
 pub mod export;
 pub mod media;
 pub mod project;
+pub mod tts;
 pub mod types;
 pub mod validation;
 
@@ -17,6 +19,9 @@ pub fn run() {
             media::import_media,
             media::generate_timeline_thumbnails,
             media::get_audio_waveform,
+            captions::import_captions,
+            tts::list_tts_voices,
+            tts::synthesize_speech,
             export::get_export_status,
             export::export_project,
         ])
@@ -112,6 +117,7 @@ mod tests {
                 volume: 100.0,
                 fade_in_ms: 200,
                 fade_out_ms: 200,
+                ..Default::default()
             }),
             caption_props: None,
             thumbnails: vec![],
@@ -133,6 +139,7 @@ mod tests {
                 text: "Hello".to_string(),
                 font_size: 28,
                 alignment: CaptionAlignment::Center,
+                ..Default::default()
             }),
             thumbnails: vec![],
             waveform_peaks: vec![],
@@ -259,5 +266,87 @@ mod tests {
         assert_eq!(export_err.code, ErrorCode::ValidationError);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn parses_srt_vtt_and_txt_caption_files() {
+        use crate::captions::import_captions;
+        use crate::types::ImportCaptionsRequest;
+
+        let tmp_dir = std::env::temp_dir().join("cutline_test_captions");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        let srt_path = tmp_dir.join("sample.srt");
+        std::fs::write(
+            &srt_path,
+            "1\n00:00:01,000 --> 00:00:03,500\nHello world\n\n2\n00:00:04,000 --> 00:00:06,000\nSecond line\n",
+        )
+        .unwrap();
+        let srt_res = import_captions(ImportCaptionsRequest {
+            path: srt_path.to_string_lossy().to_string(),
+        })
+        .expect("srt should parse");
+        assert_eq!(srt_res.cues.len(), 2);
+        assert_eq!(srt_res.cues[0].start_ms, 1000);
+        assert_eq!(srt_res.cues[0].duration_ms, 2500);
+        assert_eq!(srt_res.cues[0].text, "Hello world");
+
+        let vtt_path = tmp_dir.join("sample.vtt");
+        std::fs::write(
+            &vtt_path,
+            "WEBVTT\n\n00:00.500 --> 00:02.000 align:start\n<i>Intro</i>\n",
+        )
+        .unwrap();
+        let vtt_res = import_captions(ImportCaptionsRequest {
+            path: vtt_path.to_string_lossy().to_string(),
+        })
+        .expect("vtt should parse");
+        assert_eq!(vtt_res.cues.len(), 1);
+        assert_eq!(vtt_res.cues[0].start_ms, 500);
+        assert_eq!(vtt_res.cues[0].duration_ms, 1500);
+        assert_eq!(vtt_res.cues[0].text, "Intro");
+
+        let txt_path = tmp_dir.join("sample.txt");
+        std::fs::write(&txt_path, "[00:01.000] First\n[00:03.000] Second\n").unwrap();
+        let txt_res = import_captions(ImportCaptionsRequest {
+            path: txt_path.to_string_lossy().to_string(),
+        })
+        .expect("txt should parse");
+        assert_eq!(txt_res.cues.len(), 2);
+        assert_eq!(txt_res.cues[0].start_ms, 1000);
+        assert_eq!(txt_res.cues[0].duration_ms, 2000);
+        assert_eq!(txt_res.cues[1].text, "Second");
+
+        let bad_path = tmp_dir.join("sample.ass");
+        std::fs::write(&bad_path, "test").unwrap();
+        let bad_err = import_captions(ImportCaptionsRequest {
+            path: bad_path.to_string_lossy().to_string(),
+        })
+        .unwrap_err();
+        assert_eq!(bad_err.code, ErrorCode::UnsupportedMedia);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn rejects_empty_tts_inputs() {
+        use crate::tts::synthesize_speech;
+        use crate::types::SynthesizeSpeechRequest;
+
+        let err_text = synthesize_speech(SynthesizeSpeechRequest {
+            text: "   ".to_string(),
+            voice: "en-US-AriaNeural".to_string(),
+            rate: None,
+        })
+        .unwrap_err();
+        assert_eq!(err_text.code, ErrorCode::ValidationError);
+
+        let err_voice = synthesize_speech(SynthesizeSpeechRequest {
+            text: "Hello".to_string(),
+            voice: "".to_string(),
+            rate: None,
+        })
+        .unwrap_err();
+        assert_eq!(err_voice.code, ErrorCode::ValidationError);
     }
 }

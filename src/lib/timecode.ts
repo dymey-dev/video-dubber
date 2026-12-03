@@ -26,6 +26,15 @@ export function formatDetailedTimecode(ms: number): string {
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}.${tenths}`;
 }
 
+export function formatTimecodeFrames(ms: number, fps = 30): string {
+  const safeMs = Math.max(0, Math.round(ms));
+  const totalSeconds = Math.floor(safeMs / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  const frames = Math.floor(((safeMs % 1000) / 1000) * fps);
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}:${String(frames).padStart(2, "0")}`;
+}
+
 export function snapTimeMs(
   targetMs: number,
   snapPoints: number[],

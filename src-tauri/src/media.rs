@@ -246,6 +246,44 @@ fn extract_waveform_peaks(path: &str, bins: usize) -> Vec<f32> {
     peaks
 }
 
+pub fn import_single_media_path(raw_path: &str) -> Result<MediaAsset, AppError> {
+    let kind = validate_media_path(raw_path)?;
+    let meta = probe_media(raw_path)?;
+
+    let name = Path::new(raw_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Untitled Media")
+        .to_string();
+
+    let thumbnail_data_url = match kind {
+        MediaKind::Video => {
+            let preview_ts = (meta.duration_ms as f64 / 1000.0 * 0.1).min(1.0);
+            extract_frame_data_url(raw_path, preview_ts, 320)
+        }
+        MediaKind::Audio => None,
+    };
+
+    let waveform_peaks = if kind == MediaKind::Audio || meta.has_audio {
+        extract_waveform_peaks(raw_path, 160)
+    } else {
+        Vec::new()
+    };
+
+    Ok(MediaAsset {
+        id: Uuid::new_v4().to_string(),
+        name,
+        path: raw_path.to_string(),
+        kind,
+        duration_ms: meta.duration_ms,
+        width: meta.width,
+        height: meta.height,
+        thumbnail_data_url,
+        waveform_peaks,
+        has_audio: meta.has_audio,
+    })
+}
+
 #[tauri::command]
 pub fn import_media(request: ImportMediaRequest) -> Result<ImportMediaResponse, AppError> {
     if request.paths.is_empty() {
@@ -253,43 +291,8 @@ pub fn import_media(request: ImportMediaRequest) -> Result<ImportMediaResponse, 
     }
 
     let mut assets = Vec::with_capacity(request.paths.len());
-
     for raw_path in &request.paths {
-        let kind = validate_media_path(raw_path)?;
-        let meta = probe_media(raw_path)?;
-
-        let name = Path::new(raw_path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("Untitled Media")
-            .to_string();
-
-        let thumbnail_data_url = match kind {
-            MediaKind::Video => {
-                let preview_ts = (meta.duration_ms as f64 / 1000.0 * 0.1).min(1.0);
-                extract_frame_data_url(raw_path, preview_ts, 320)
-            }
-            MediaKind::Audio => None,
-        };
-
-        let waveform_peaks = if kind == MediaKind::Audio || meta.has_audio {
-            extract_waveform_peaks(raw_path, 160)
-        } else {
-            Vec::new()
-        };
-
-        assets.push(MediaAsset {
-            id: Uuid::new_v4().to_string(),
-            name,
-            path: raw_path.clone(),
-            kind,
-            duration_ms: meta.duration_ms,
-            width: meta.width,
-            height: meta.height,
-            thumbnail_data_url,
-            waveform_peaks,
-            has_audio: meta.has_audio,
-        });
+        assets.push(import_single_media_path(raw_path)?);
     }
 
     Ok(ImportMediaResponse { assets })

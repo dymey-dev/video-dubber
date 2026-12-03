@@ -194,12 +194,30 @@ pub fn validate_project(project: &ProjectDocument) -> Result<(), AppError> {
                     clip.name
                 )));
             }
+            if !ap.speed.is_finite() || ap.speed < 0.1 || ap.speed > 10.0 {
+                return Err(AppError::validation(format!(
+                    "Audio clip '{}' speed must be between 0.1x and 10x.",
+                    clip.name
+                )));
+            }
         }
 
         if let Some(cp) = &clip.caption_props {
             if cp.font_size < 8 || cp.font_size > 200 {
                 return Err(AppError::validation(format!(
                     "Caption '{}' font size must be between 8 and 200.",
+                    clip.name
+                )));
+            }
+            if !cp.opacity.is_finite() || cp.opacity < 0.0 || cp.opacity > 100.0 {
+                return Err(AppError::validation(format!(
+                    "Caption '{}' opacity must be between 0 and 100.",
+                    clip.name
+                )));
+            }
+            if !cp.scale.is_finite() || cp.scale <= 0.0 || cp.scale > 1000.0 {
+                return Err(AppError::validation(format!(
+                    "Caption '{}' scale must be between 1 and 1000.",
                     clip.name
                 )));
             }

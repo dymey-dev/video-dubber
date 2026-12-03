@@ -24,9 +24,64 @@ import {
   isTauriRuntime,
   normalizeAppError,
 } from "@/lib/commands";
+import { createDefaultCaptionProps } from "@/lib/captionPresets";
 import { clamp } from "@/lib/timecode";
 
 export type ToolTab = "media" | "audio" | "text" | "captions" | "effects";
+
+export interface VoiceProfile {
+  id: string;
+  name: string;
+  voiceShortName: string;
+  rate?: string | null;
+  isDefault?: boolean;
+}
+
+export const DEFAULT_VOICE_PROFILES: VoiceProfile[] = [
+  {
+    id: "default-km-piseth",
+    name: "Khmer Piseth",
+    voiceShortName: "km-KH-PisethNeural",
+    rate: null,
+    isDefault: true,
+  },
+  {
+    id: "default-km-sreymom",
+    name: "Khmer Sreymom",
+    voiceShortName: "km-KH-SreymomNeural",
+    rate: null,
+    isDefault: true,
+  },
+];
+
+const VOICE_PROFILES_STORAGE_KEY = "cutline.voiceProfiles.v1";
+
+function loadVoiceProfiles(): VoiceProfile[] {
+  try {
+    const raw = localStorage.getItem(VOICE_PROFILES_STORAGE_KEY);
+    if (raw === null) return DEFAULT_VOICE_PROFILES;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return DEFAULT_VOICE_PROFILES;
+    return parsed.filter(
+      (item): item is VoiceProfile =>
+        typeof item === "object" &&
+        item !== null &&
+        typeof (item as VoiceProfile).id === "string" &&
+        typeof (item as VoiceProfile).name === "string" &&
+        typeof (item as VoiceProfile).voiceShortName === "string"
+    );
+  } catch {
+    return DEFAULT_VOICE_PROFILES;
+  }
+}
+
+function saveVoiceProfiles(profiles: VoiceProfile[]): void {
+  try {
+    localStorage.setItem(VOICE_PROFILES_STORAGE_KEY, JSON.stringify(profiles));
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
 
 interface EditorContextValue {
   project: ProjectDocument;
@@ -44,6 +99,15 @@ interface EditorContextValue {
   canRedo: boolean;
   hasPlayableMedia: boolean;
   totalDurationMs: number;
+  voiceProfiles: VoiceProfile[];
+  addVoiceProfile: (name: string, voiceShortName: string, rate?: string | null) => VoiceProfile;
+  updateVoiceProfile: (
+    profileId: string,
+    patch: { name?: string; voiceShortName?: string; rate?: string | null }
+  ) => void;
+  removeVoiceProfile: (profileId: string) => void;
+  resetVoiceProfiles: () => void;
+  applyVoiceProfileToAllCaptions: (profileId: string) => void;
   setActiveTool: (tool: ToolTab) => void;
   setCurrentTimeMs: (ms: number) => void;
   setIsPlaying: (playing: boolean) => void;
@@ -61,6 +125,12 @@ interface EditorContextValue {
   importMediaFiles: (paths?: string[]) => Promise<void>;
   addAssetToTimeline: (asset: MediaAsset, targetTrackId?: string, startMs?: number) => void;
   addCaptionClip: (text?: string, startMs?: number, durationMs?: number) => void;
+  importCaptionFile: () => Promise<void>;
+  generateCaptionTts: (
+    clipIds: string[],
+    voiceShortName: string,
+    syncSpeechAndText: boolean
+  ) => Promise<void>;
   addAudioTrack: (role: AudioTrackRole) => void;
   moveClip: (clipId: string, newStartMs: number, newTrackId?: string) => void;
   trimClip: (clipId: string, edge: "left" | "right", newBoundaryMs: number) => void;
@@ -101,6 +171,10 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
   const [snapEnabled, setSnapEnabled] = useState<boolean>(true);
   const [isImporting, setIsImporting] = useState<boolean>(false);
   const [errorBanner, setErrorBanner] = useState<AppError | null>(null);
+  const [voiceProfiles, setVoiceProfiles] = useState<VoiceProfile[]>(() => loadVoiceProfiles());
+
+  const voiceProfilesRef = useRef(voiceProfiles);
+  voiceProfilesRef.current = voiceProfiles;
 
   const projectRef = useRef(project);
   projectRef.current = project;
@@ -386,7 +460,9 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
             ? { positionX: 0, positionY: 0, scale: 100, rotation: 0, opacity: 100 }
             : null,
         audioProps:
-          targetKind === "audio" ? { volume: 100, fadeInMs: 0, fadeOutMs: 0 } : null,
+          targetKind === "audio"
+            ? { volume: 100, fadeInMs: 0, fadeOutMs: 0, speed: 1, preservePitch: false }
+            : null,
         captionProps: null,
         thumbnails: asset.thumbnailDataUrl ? [asset.thumbnailDataUrl] : [],
         waveformPeaks: asset.waveformPeaks,
@@ -443,11 +519,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
         sourceDurationMs: Math.max(300, Math.round(durationMs)),
         videoProps: null,
         audioProps: null,
-        captionProps: {
-          text: text.trim() || "Caption",
-          fontSize: 28,
-          alignment: "center",
-        },
+        captionProps: createDefaultCaptionProps(text.trim() || "Caption"),
         thumbnails: [],
         waveformPeaks: [],
       };
@@ -457,6 +529,174 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
         clips: [...prev.clips, clip],
       }));
       setSelectedClipId(newClipId);
+    },
+    [commitProject]
+  );
+
+  const importCaptionFile = useCallback(async () => {
+    try {
+      if (!isTauriRuntime()) {
+        setErrorBanner({
+          code: "validationError",
+          message: "Uploading caption files requires the desktop app runtime.",
+          details: null,
+        });
+        return;
+      }
+
+      const selected = await openDialog({
+        multiple: false,
+        filters: [
+          {
+            name: "Caption Files",
+            extensions: ["srt", "vtt", "txt"],
+          },
+        ],
+      });
+      if (!selected || typeof selected !== "string") return;
+
+      const track = projectRef.current.tracks.find((t) => t.kind === "captions");
+      if (!track) return;
+
+      const res = await commands.importCaptions({ path: selected });
+      const newClips: TimelineClip[] = res.cues.map((cue) => ({
+        id: crypto.randomUUID(),
+        trackId: track.id,
+        assetId: null,
+        kind: "captions",
+        name: cue.text.slice(0, 40) || "Caption",
+        startMs: Math.max(0, Math.round(cue.startMs)),
+        durationMs: Math.max(200, Math.round(cue.durationMs)),
+        sourceStartMs: 0,
+        sourceDurationMs: Math.max(200, Math.round(cue.durationMs)),
+        videoProps: null,
+        audioProps: null,
+        captionProps: createDefaultCaptionProps(cue.text),
+        thumbnails: [],
+        waveformPeaks: [],
+      }));
+
+      if (newClips.length === 0) return;
+
+      commitProject((prev) => ({
+        ...prev,
+        clips: [...prev.clips, ...newClips],
+      }));
+      setSelectedClipId(newClips[0].id);
+      setErrorBanner(null);
+    } catch (err) {
+      setErrorBanner(normalizeAppError(err));
+    }
+  }, [commitProject]);
+
+  const generateCaptionTts = useCallback(
+    async (clipIds: string[], voiceShortName: string, syncSpeechAndText: boolean) => {
+      try {
+        if (!isTauriRuntime()) {
+          setErrorBanner({
+            code: "validationError",
+            message: "Edge TTS synthesis requires the desktop app runtime.",
+            details: null,
+          });
+          return;
+        }
+
+        const targets = projectRef.current.clips.filter(
+          (c) => c.kind === "captions" && clipIds.includes(c.id)
+        );
+        if (targets.length === 0) return;
+
+        const results: {
+          captionId: string;
+          startMs: number;
+          asset: MediaAsset;
+        }[] = [];
+
+        for (const cap of targets) {
+          const text = (cap.captionProps?.text || cap.name).trim();
+          if (!text) continue;
+          const profileId = cap.captionProps?.voiceProfileId;
+          const profile = profileId
+            ? voiceProfilesRef.current.find((p) => p.id === profileId)
+            : undefined;
+          const resolvedVoice =
+            profile?.voiceShortName ||
+            voiceShortName ||
+            DEFAULT_VOICE_PROFILES[0].voiceShortName;
+          const resolvedRate = profile?.rate ?? null;
+          const res = await commands.synthesizeSpeech({
+            text,
+            voice: resolvedVoice,
+            rate: resolvedRate,
+          });
+          results.push({
+            captionId: cap.id,
+            startMs: cap.startMs,
+            asset: res.asset,
+          });
+        }
+
+        if (results.length === 0) return;
+
+        commitProject((prev) => {
+          let voiceoverTrack = prev.tracks.find(
+            (t) => t.kind === "audio" && t.audioRole === "voiceover"
+          );
+          let nextTracks = prev.tracks;
+          if (!voiceoverTrack) {
+            voiceoverTrack = {
+              id: `track-voiceover-${crypto.randomUUID().slice(0, 8)}`,
+              name: "Voiceover",
+              kind: "audio",
+              audioRole: "voiceover",
+              muted: false,
+              solo: false,
+              volume: 100,
+            };
+            nextTracks = [...prev.tracks, voiceoverTrack];
+          }
+
+          const newAssets = results.map((r) => r.asset);
+          const newAudioClips: TimelineClip[] = results.map((r) => ({
+            id: crypto.randomUUID(),
+            trackId: voiceoverTrack!.id,
+            assetId: r.asset.id,
+            kind: "audio",
+            name: r.asset.name,
+            startMs: r.startMs,
+            durationMs: r.asset.durationMs,
+            sourceStartMs: 0,
+            sourceDurationMs: r.asset.durationMs,
+            videoProps: null,
+            audioProps: { volume: 100, fadeInMs: 0, fadeOutMs: 0, speed: 1, preservePitch: false },
+            captionProps: null,
+            thumbnails: [],
+            waveformPeaks: r.asset.waveformPeaks,
+          }));
+
+          const durationByCaptionId = new Map(
+            results.map((r) => [r.captionId, r.asset.durationMs])
+          );
+
+          const updatedClips = syncSpeechAndText
+            ? prev.clips.map((c) => {
+                const ttsDur = durationByCaptionId.get(c.id);
+                return ttsDur !== undefined ? { ...c, durationMs: ttsDur } : c;
+              })
+            : prev.clips;
+
+          return {
+            ...prev,
+            tracks: nextTracks,
+            assets: [...prev.assets, ...newAssets],
+            clips: [...updatedClips, ...newAudioClips],
+          };
+        });
+
+        setErrorBanner(null);
+      } catch (err) {
+        setErrorBanner(normalizeAppError(err));
+      }
     },
     [commitProject]
   );
@@ -606,8 +846,16 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         clips: prev.clips.map((c) => {
           if (c.id !== clipId) return c;
+          let nextDurationMs = c.durationMs;
+          if (c.audioProps && patch.audioProps?.speed !== undefined) {
+            const oldSpeed = Math.max(0.1, c.audioProps.speed || 1);
+            const newSpeed = clamp(patch.audioProps.speed, 0.2, 4.0);
+            const sourceSpanMs = c.durationMs * oldSpeed;
+            nextDurationMs = Math.max(200, Math.round(sourceSpanMs / newSpeed));
+          }
           return {
             ...c,
+            durationMs: nextDurationMs,
             name:
               patch.captionProps?.text !== undefined
                 ? patch.captionProps.text.trim() || "Caption"
@@ -642,6 +890,100 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
       commitProject((prev) => ({
         ...prev,
         tracks: prev.tracks.map((t) => (t.id === trackId ? { ...t, ...patch } : t)),
+      }));
+    },
+    [commitProject]
+  );
+
+  const addVoiceProfile = useCallback(
+    (name: string, voiceShortName: string, rate: string | null = null): VoiceProfile => {
+      const trimmedName = name.trim() || voiceShortName;
+      const created: VoiceProfile = {
+        id: `vp-${crypto.randomUUID().slice(0, 8)}`,
+        name: trimmedName,
+        voiceShortName,
+        rate,
+        isDefault: false,
+      };
+      setVoiceProfiles((prev) => {
+        const next = [...prev, created];
+        saveVoiceProfiles(next);
+        return next;
+      });
+      return created;
+    },
+    []
+  );
+
+  const updateVoiceProfile = useCallback(
+    (
+      profileId: string,
+      patch: { name?: string; voiceShortName?: string; rate?: string | null }
+    ) => {
+      setVoiceProfiles((prev) => {
+        const next = prev.map((p) => {
+          if (p.id !== profileId) return p;
+          const nextName =
+            patch.name !== undefined ? patch.name.trim() || p.name : p.name;
+          return {
+            ...p,
+            name: nextName,
+            voiceShortName: patch.voiceShortName ?? p.voiceShortName,
+            rate: patch.rate !== undefined ? patch.rate : p.rate,
+          };
+        });
+        saveVoiceProfiles(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const removeVoiceProfile = useCallback(
+    (profileId: string) => {
+      setVoiceProfiles((prev) => {
+        const next = prev.filter((p) => p.id !== profileId);
+        saveVoiceProfiles(next);
+        return next;
+      });
+      commitProject((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) =>
+          c.kind === "captions" && c.captionProps?.voiceProfileId === profileId
+            ? {
+                ...c,
+                captionProps: {
+                  ...c.captionProps,
+                  voiceProfileId: null,
+                },
+              }
+            : c
+        ),
+      }));
+    },
+    [commitProject]
+  );
+
+  const resetVoiceProfiles = useCallback(() => {
+    setVoiceProfiles(DEFAULT_VOICE_PROFILES);
+    saveVoiceProfiles(DEFAULT_VOICE_PROFILES);
+  }, []);
+
+  const applyVoiceProfileToAllCaptions = useCallback(
+    (profileId: string) => {
+      commitProject((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) =>
+          c.kind === "captions" && c.captionProps
+            ? {
+                ...c,
+                captionProps: {
+                  ...c.captionProps,
+                  voiceProfileId: profileId,
+                },
+              }
+            : c
+        ),
       }));
     },
     [commitProject]
@@ -683,6 +1025,12 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     canRedo: future.length > 0,
     hasPlayableMedia,
     totalDurationMs,
+    voiceProfiles,
+    addVoiceProfile,
+    updateVoiceProfile,
+    removeVoiceProfile,
+    resetVoiceProfiles,
+    applyVoiceProfileToAllCaptions,
     setActiveTool,
     setCurrentTimeMs,
     setIsPlaying,
@@ -700,6 +1048,8 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     importMediaFiles,
     addAssetToTimeline,
     addCaptionClip,
+    importCaptionFile,
+    generateCaptionTts,
     addAudioTrack,
     moveClip,
     trimClip,

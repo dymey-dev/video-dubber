@@ -19,6 +19,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { hexToRgba } from "@/lib/captionPresets";
 import { isTauriRuntime } from "@/lib/commands";
 import { clamp, formatTimecode } from "@/lib/timecode";
 import { cn } from "@/lib/utils";
@@ -300,11 +301,49 @@ export function PreviewCanvas() {
                   selectClip(activeCaptionClip.id);
                 }}
                 style={{
+                  fontFamily: cp.fontFamily || "Inter",
                   fontSize: `${Math.max(10, Math.round(cp.fontSize * (stageSize.width / 360)))}px`,
                   textAlign: cp.alignment,
+                  fontWeight: cp.bold ? 700 : 500,
+                  fontStyle: cp.italic ? "italic" : "normal",
+                  textDecoration: cp.underline ? "underline" : "none",
+                  textTransform: cp.uppercase ? "uppercase" : "none",
+                  color: cp.fillColor || "#FFFFFF",
+                  backgroundColor: cp.backgroundColor
+                    ? hexToRgba(cp.backgroundColor, cp.backgroundOpacity ?? 100)
+                    : "transparent",
+                  WebkitTextStroke:
+                    cp.strokeColor && cp.strokeWidth > 0
+                      ? `${cp.strokeWidth}px ${cp.strokeColor}`
+                      : undefined,
+                  paintOrder: "stroke fill",
+                  textShadow: (() => {
+                    const parts: string[] = [];
+                    if (cp.shadowColor) {
+                      const rad = ((cp.shadowAngle ?? -45) * Math.PI) / 180;
+                      const dist = cp.shadowDistance ?? 5;
+                      const ox = Math.round(Math.cos(rad) * dist * 10) / 10;
+                      const oy = Math.round(-Math.sin(rad) * dist * 10) / 10;
+                      const blur = Math.round(((cp.shadowBlur ?? 33) * 0.28) * 10) / 10;
+                      parts.push(
+                        `${ox}px ${oy}px ${blur}px ${hexToRgba(
+                          cp.shadowColor,
+                          cp.shadowOpacity ?? 90
+                        )}`
+                      );
+                    }
+                    if (cp.glow) {
+                      parts.push(`0 0 12px ${cp.strokeColor || cp.fillColor || "#FFFFFF"}`);
+                    }
+                    return parts.length > 0 ? parts.join(", ") : undefined;
+                  })(),
+                  opacity: clamp((cp.opacity ?? 100) / 100, 0, 1),
+                  transform: `translate(${cp.positionX ?? 0}px, ${cp.positionY ?? 0}px) scale(${
+                    (cp.scale ?? 100) / 100
+                  }) rotate(${cp.rotation ?? 0}deg)`,
                 }}
                 className={cn(
-                  "absolute right-4 bottom-6 left-4 rounded px-2 py-1 font-semibold text-foreground bg-card/85 border border-border/80 cursor-pointer",
+                  "absolute right-4 bottom-6 left-4 rounded px-2.5 py-1 whitespace-pre-wrap break-words cursor-pointer",
                   selectedClipId === activeCaptionClip.id && "ring-2 ring-ring"
                 )}
               >

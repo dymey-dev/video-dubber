@@ -98,7 +98,11 @@ export function useAudioSync() {
 
       const elapsedInClip = currentTimeMs - clip.startMs;
       const remainingInClip = clip.startMs + clip.durationMs - currentTimeMs;
-      const desiredSec = (clip.sourceStartMs + elapsedInClip) / 1000;
+      const speed = clamp(clip.audioProps?.speed ?? 1, 0.2, 4.0);
+      const desiredSec = (clip.sourceStartMs + elapsedInClip * speed) / 1000;
+
+      entry.el.playbackRate = speed;
+      entry.el.preservesPitch = Boolean(clip.audioProps?.preservePitch);
 
       const trackVol = (track?.volume ?? 100) / 100;
       const clipVol = (clip.audioProps?.volume ?? 100) / 100;

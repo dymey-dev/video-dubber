@@ -291,7 +291,19 @@ pub fn import_single_media_path(raw_path: &str) -> Result<MediaAsset, AppError> 
 }
 
 #[tauri::command]
-pub fn import_media(request: ImportMediaRequest) -> Result<ImportMediaResponse, AppError> {
+pub async fn import_media(request: ImportMediaRequest) -> Result<ImportMediaResponse, AppError> {
+    tauri::async_runtime::spawn_blocking(move || import_media_sync(request))
+        .await
+        .map_err(|e| {
+            AppError::new(
+                ErrorCode::InternalError,
+                "Media import background task failed.",
+                Some(e.to_string()),
+            )
+        })?
+}
+
+pub fn import_media_sync(request: ImportMediaRequest) -> Result<ImportMediaResponse, AppError> {
     if request.paths.is_empty() {
         return Err(AppError::validation("Please select at least one media file to import."));
     }
@@ -305,7 +317,21 @@ pub fn import_media(request: ImportMediaRequest) -> Result<ImportMediaResponse, 
 }
 
 #[tauri::command]
-pub fn generate_timeline_thumbnails(
+pub async fn generate_timeline_thumbnails(
+    request: GenerateThumbnailsRequest,
+) -> Result<GenerateThumbnailsResponse, AppError> {
+    tauri::async_runtime::spawn_blocking(move || generate_timeline_thumbnails_sync(request))
+        .await
+        .map_err(|e| {
+            AppError::new(
+                ErrorCode::InternalError,
+                "Thumbnail generation background task failed.",
+                Some(e.to_string()),
+            )
+        })?
+}
+
+pub fn generate_timeline_thumbnails_sync(
     request: GenerateThumbnailsRequest,
 ) -> Result<GenerateThumbnailsResponse, AppError> {
     let kind = validate_media_path(&request.path)?;
@@ -345,7 +371,19 @@ pub fn generate_timeline_thumbnails(
 }
 
 #[tauri::command]
-pub fn get_audio_waveform(request: GetWaveformRequest) -> Result<GetWaveformResponse, AppError> {
+pub async fn get_audio_waveform(request: GetWaveformRequest) -> Result<GetWaveformResponse, AppError> {
+    tauri::async_runtime::spawn_blocking(move || get_audio_waveform_sync(request))
+        .await
+        .map_err(|e| {
+            AppError::new(
+                ErrorCode::InternalError,
+                "Waveform generation background task failed.",
+                Some(e.to_string()),
+            )
+        })?
+}
+
+pub fn get_audio_waveform_sync(request: GetWaveformRequest) -> Result<GetWaveformResponse, AppError> {
     let _kind = validate_media_path(&request.path)?;
     if request.bins < 8 || request.bins > 1024 {
         return Err(AppError::validation(

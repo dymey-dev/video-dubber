@@ -5,11 +5,25 @@ use crate::types::{
     MediaKind, TimelineClip, TrackKind,
 };
 use crate::validation::validate_project;
+use serde::Serialize;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use tauri::Emitter;
 use uuid::Uuid;
+
+static EXPORT_CANCELLED: AtomicBool = AtomicBool::new(false);
+static ACTIVE_EXPORT_PID: Mutex<Option<u32>> = Mutex::new(None);
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportProgressPayload {
+    percent: f64,
+}
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -258,7 +272,51 @@ impl Drop for TempCleanup {
 }
 
 #[tauri::command]
-pub fn export_project(request: ExportRequest) -> Result<(), AppError> {
+pub fn cancel_export() -> Result<(), AppError> {
+    EXPORT_CANCELLED.store(true, Ordering::SeqCst);
+    if let Ok(mut guard) = ACTIVE_EXPORT_PID.lock() {
+        if let Some(pid) = guard.take() {
+            #[cfg(target_os = "windows")]
+            {
+                let mut kill_cmd = Command::new("taskkill");
+                kill_cmd.args(["/F", "/T", "/PID", &pid.to_string()]);
+                kill_cmd.creation_flags(CREATE_NO_WINDOW);
+                let _ = kill_cmd.output();
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn export_project(
+    app: tauri::AppHandle,
+    request: ExportRequest,
+) -> Result<(), AppError> {
+    tauri::async_runtime::spawn_blocking(move || export_project_with_progress(Some(app), request))
+        .await
+        .map_err(|e| {
+            AppError::new(
+                ErrorCode::InternalError,
+                "Export background task failed.",
+                Some(e.to_string()),
+            )
+        })?
+}
+
+pub fn export_project_sync(request: ExportRequest) -> Result<(), AppError> {
+    export_project_with_progress(None, request)
+}
+
+fn export_project_with_progress(
+    app: Option<tauri::AppHandle>,
+    request: ExportRequest,
+) -> Result<(), AppError> {
+    EXPORT_CANCELLED.store(false, Ordering::SeqCst);
     validate_project(&request.project)?;
 
     let out_path_str = request.output_path.trim();
@@ -327,13 +385,27 @@ pub fn export_project(request: ExportRequest) -> Result<(), AppError> {
         (audible, (track.volume / 100.0).clamp(0.0, 2.0))
     };
 
+    let track_order: std::collections::HashMap<&str, usize> = request
+        .project
+        .tracks
+        .iter()
+        .enumerate()
+        .map(|(idx, t)| (t.id.as_str(), idx))
+        .collect();
+
     let mut visual_clips: Vec<&TimelineClip> = request
         .project
         .clips
         .iter()
         .filter(|c| c.kind == TrackKind::Video && c.asset_id.is_some())
         .collect();
-    visual_clips.sort_by_key(|c| c.start_ms);
+    // Bottommost track (higher index) renders first as background; topmost track (lower index) overlays on top.
+    visual_clips.sort_by_key(|c| {
+        (
+            std::cmp::Reverse(track_order.get(c.track_id.as_str()).copied().unwrap_or(usize::MAX)),
+            c.start_ms,
+        )
+    });
 
     let mut audio_clips: Vec<&TimelineClip> = request
         .project
@@ -652,23 +724,108 @@ pub fn export_project(request: ExportRequest) -> Result<(), AppError> {
         }
     }
 
-    ffmpeg_args.push(out_path_str.to_string());
+    ffmpeg_args.extend([
+        "-threads".to_string(),
+        "0".to_string(),
+        "-nostats".to_string(),
+        "-progress".to_string(),
+        "pipe:1".to_string(),
+        out_path_str.to_string(),
+    ]);
 
-    let output = hidden_ffmpeg().args(&ffmpeg_args).output().map_err(|e| {
+    let mut child = hidden_ffmpeg()
+        .args(&ffmpeg_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            AppError::new(
+                ErrorCode::InternalError,
+                "Failed to execute FFmpeg for export.",
+                Some(e.to_string()),
+            )
+        })?;
+
+    if let Ok(mut guard) = ACTIVE_EXPORT_PID.lock() {
+        *guard = Some(child.id());
+    }
+
+    let stderr_handle = child.stderr.take().map(|mut stderr_pipe| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = stderr_pipe.read_to_string(&mut buf);
+            buf
+        })
+    });
+
+    if let Some(stdout_pipe) = child.stdout.take() {
+        let reader = BufReader::new(stdout_pipe);
+        let mut last_emitted_pct = -1.0_f64;
+        for line in reader.lines().map_while(Result::ok) {
+            if EXPORT_CANCELLED.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Some(val) = line.strip_prefix("out_time_us=") {
+                if let Ok(us) = val.trim().parse::<i64>() {
+                    let pct = ((us as f64 / 1_000_000.0) / total_sec * 100.0).clamp(0.0, 99.5);
+                    if (pct - last_emitted_pct).abs() >= 0.2 {
+                        last_emitted_pct = pct;
+                        if let Some(ref handle) = app {
+                            let _ = handle.emit(
+                                "export-progress",
+                                ExportProgressPayload { percent: pct },
+                            );
+                        }
+                    }
+                }
+            } else if line.trim() == "progress=end" {
+                if let Some(ref handle) = app {
+                    let _ = handle.emit(
+                        "export-progress",
+                        ExportProgressPayload { percent: 100.0 },
+                    );
+                }
+            }
+        }
+    }
+
+    let status = child.wait().map_err(|e| {
+        if let Ok(mut guard) = ACTIVE_EXPORT_PID.lock() {
+            *guard = None;
+        }
         AppError::new(
             ErrorCode::InternalError,
-            "Failed to execute FFmpeg for export.",
+            "Failed while waiting for FFmpeg export.",
             Some(e.to_string()),
         )
     })?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    if let Ok(mut guard) = ACTIVE_EXPORT_PID.lock() {
+        *guard = None;
+    }
+
+    let stderr_text = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if EXPORT_CANCELLED.load(Ordering::SeqCst) {
+        let _ = fs::remove_file(out_path_str);
+        return Err(AppError::validation("Export cancelled."));
+    }
+
+    if !status.success() {
         return Err(AppError::new(
             ErrorCode::InternalError,
             "FFmpeg export and muxing failed.",
-            Some(stderr),
+            Some(stderr_text),
         ));
+    }
+
+    if let Some(ref handle) = app {
+        let _ = handle.emit(
+            "export-progress",
+            ExportProgressPayload { percent: 100.0 },
+        );
     }
 
     Ok(())

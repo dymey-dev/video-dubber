@@ -24,6 +24,7 @@ pub fn run() {
             tts::synthesize_speech,
             export::get_export_status,
             export::export_project,
+            export::cancel_export,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -156,8 +157,10 @@ mod tests {
 
     #[test]
     fn media_import_thumbnails_waveform_and_project_roundtrip() {
-        use crate::export::export_project;
-        use crate::media::{generate_timeline_thumbnails, get_audio_waveform, import_media};
+        use crate::export::export_project_sync;
+        use crate::media::{
+            generate_timeline_thumbnails_sync, get_audio_waveform_sync, import_media_sync,
+        };
         use crate::project::{open_project, save_project};
         use crate::types::{
             ExportRequest, ExportSettings, GenerateThumbnailsRequest, GetWaveformRequest,
@@ -207,7 +210,7 @@ mod tests {
             .expect("ffmpeg should run");
         assert!(a_status.success());
 
-        let imported = import_media(ImportMediaRequest {
+        let imported = import_media_sync(ImportMediaRequest {
             paths: vec![
                 video_path.to_string_lossy().to_string(),
                 audio_path.to_string_lossy().to_string(),
@@ -222,7 +225,7 @@ mod tests {
         assert_eq!(imported.assets[1].kind, MediaKind::Audio);
         assert!(!imported.assets[1].waveform_peaks.is_empty());
 
-        let thumbs = generate_timeline_thumbnails(GenerateThumbnailsRequest {
+        let thumbs = generate_timeline_thumbnails_sync(GenerateThumbnailsRequest {
             path: video_path.to_string_lossy().to_string(),
             count: 3,
             width: 120,
@@ -230,7 +233,7 @@ mod tests {
         .expect("thumbnails should generate");
         assert_eq!(thumbs.thumbnails.len(), 3);
 
-        let wf = get_audio_waveform(GetWaveformRequest {
+        let wf = get_audio_waveform_sync(GetWaveformRequest {
             path: audio_path.to_string_lossy().to_string(),
             bins: 32,
         })
@@ -252,7 +255,7 @@ mod tests {
         assert_eq!(reopened.name, "Integration");
         assert_eq!(reopened.assets.len(), 2);
 
-        let export_err = export_project(ExportRequest {
+        let export_err = export_project_sync(ExportRequest {
             project: reopened,
             output_path: "out.mp4".to_string(),
             settings: ExportSettings {
@@ -270,7 +273,7 @@ mod tests {
 
     #[test]
     fn parses_srt_vtt_and_txt_caption_files() {
-        use crate::captions::import_captions;
+        use crate::captions::import_captions_sync;
         use crate::types::ImportCaptionsRequest;
 
         let tmp_dir = std::env::temp_dir().join("cutline_test_captions");
@@ -282,7 +285,7 @@ mod tests {
             "1\n00:00:01,000 --> 00:00:03,500\nHello world\n\n2\n00:00:04,000 --> 00:00:06,000\nSecond line\n",
         )
         .unwrap();
-        let srt_res = import_captions(ImportCaptionsRequest {
+        let srt_res = import_captions_sync(ImportCaptionsRequest {
             path: srt_path.to_string_lossy().to_string(),
         })
         .expect("srt should parse");
@@ -297,7 +300,7 @@ mod tests {
             "WEBVTT\n\n00:00.500 --> 00:02.000 align:start\n<i>Intro</i>\n",
         )
         .unwrap();
-        let vtt_res = import_captions(ImportCaptionsRequest {
+        let vtt_res = import_captions_sync(ImportCaptionsRequest {
             path: vtt_path.to_string_lossy().to_string(),
         })
         .expect("vtt should parse");
@@ -308,7 +311,7 @@ mod tests {
 
         let txt_path = tmp_dir.join("sample.txt");
         std::fs::write(&txt_path, "[00:01.000] First\n[00:03.000] Second\n").unwrap();
-        let txt_res = import_captions(ImportCaptionsRequest {
+        let txt_res = import_captions_sync(ImportCaptionsRequest {
             path: txt_path.to_string_lossy().to_string(),
         })
         .expect("txt should parse");
@@ -319,7 +322,7 @@ mod tests {
 
         let bad_path = tmp_dir.join("sample.ass");
         std::fs::write(&bad_path, "test").unwrap();
-        let bad_err = import_captions(ImportCaptionsRequest {
+        let bad_err = import_captions_sync(ImportCaptionsRequest {
             path: bad_path.to_string_lossy().to_string(),
         })
         .unwrap_err();
@@ -330,10 +333,10 @@ mod tests {
 
     #[test]
     fn rejects_empty_tts_inputs() {
-        use crate::tts::synthesize_speech;
+        use crate::tts::synthesize_speech_sync;
         use crate::types::SynthesizeSpeechRequest;
 
-        let err_text = synthesize_speech(SynthesizeSpeechRequest {
+        let err_text = synthesize_speech_sync(SynthesizeSpeechRequest {
             text: "   ".to_string(),
             voice: "en-US-AriaNeural".to_string(),
             rate: None,
@@ -341,12 +344,153 @@ mod tests {
         .unwrap_err();
         assert_eq!(err_text.code, ErrorCode::ValidationError);
 
-        let err_voice = synthesize_speech(SynthesizeSpeechRequest {
+        let err_voice = synthesize_speech_sync(SynthesizeSpeechRequest {
             text: "Hello".to_string(),
             voice: "".to_string(),
             rate: None,
         })
         .unwrap_err();
         assert_eq!(err_voice.code, ErrorCode::ValidationError);
+    }
+
+    #[test]
+    fn exports_video_with_image_overlay_layer() {
+        use crate::export::export_project_sync;
+        use crate::media::import_media_sync;
+        use crate::types::{
+            ExportRequest, ExportSettings, ImportMediaRequest, MediaKind, TimelineClip,
+            TimelineTrack, TrackKind, VideoClipProps,
+        };
+        use std::process::Command;
+
+        let tmp_dir = std::env::temp_dir().join("cutline_test_overlay_export");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let video_path = tmp_dir.join("bg.mp4");
+        let image_path = tmp_dir.join("overlay.png");
+        let out_path = tmp_dir.join("muxed.mp4");
+        let ffmpeg_bin = crate::media::resolve_binary("ffmpeg");
+
+        assert!(Command::new(&ffmpeg_bin)
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=320x240:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                "-shortest",
+                video_path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+
+        assert!(Command::new(&ffmpeg_bin)
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=160x160:d=1",
+                "-frames:v",
+                "1",
+                image_path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+
+        let imported = import_media_sync(ImportMediaRequest {
+            paths: vec![
+                video_path.to_string_lossy().to_string(),
+                image_path.to_string_lossy().to_string(),
+            ],
+        })
+        .unwrap();
+        assert_eq!(imported.assets[0].kind, MediaKind::Video);
+        assert_eq!(imported.assets[1].kind, MediaKind::Image);
+
+        let mut proj = create_blank_project(Some("Overlay Export".to_string())).unwrap();
+        // Insert an overlay video track ABOVE the default video track
+        let overlay_track = TimelineTrack {
+            id: "track-video-2".to_string(),
+            name: "Video 2".to_string(),
+            kind: TrackKind::Video,
+            audio_role: None,
+            muted: false,
+            solo: false,
+            volume: 100.0,
+        };
+        proj.tracks.insert(1, overlay_track);
+        proj.assets = imported.assets.clone();
+        proj.clips = vec![
+            // Overlay image placed first in clips vec on the TOP track
+            TimelineClip {
+                id: "clip-overlay".to_string(),
+                track_id: "track-video-2".to_string(),
+                asset_id: Some(imported.assets[1].id.clone()),
+                kind: TrackKind::Video,
+                name: "overlay.png".to_string(),
+                start_ms: 0,
+                duration_ms: 1000,
+                source_start_ms: 0,
+                source_duration_ms: 5000,
+                video_props: Some(VideoClipProps {
+                    position_x: 10.0,
+                    position_y: -10.0,
+                    scale: 50.0,
+                    rotation: 0.0,
+                    opacity: 85.0,
+                }),
+                audio_props: None,
+                caption_props: None,
+                thumbnails: vec![],
+                waveform_peaks: vec![],
+            },
+            // Background video on the LOWER track
+            TimelineClip {
+                id: "clip-bg".to_string(),
+                track_id: "track-video".to_string(),
+                asset_id: Some(imported.assets[0].id.clone()),
+                kind: TrackKind::Video,
+                name: "bg.mp4".to_string(),
+                start_ms: 0,
+                duration_ms: 1000,
+                source_start_ms: 0,
+                source_duration_ms: 1000,
+                video_props: Some(VideoClipProps {
+                    position_x: 0.0,
+                    position_y: 0.0,
+                    scale: 100.0,
+                    rotation: 0.0,
+                    opacity: 100.0,
+                }),
+                audio_props: None,
+                caption_props: None,
+                thumbnails: vec![],
+                waveform_peaks: vec![],
+            },
+        ];
+
+        export_project_sync(ExportRequest {
+            project: proj,
+            output_path: out_path.to_string_lossy().to_string(),
+            settings: ExportSettings {
+                resolution: "720p".to_string(),
+                fps: 24,
+                format: "mp4".to_string(),
+                quality: "draft".to_string(),
+            },
+        })
+        .expect("overlay export should succeed");
+
+        assert!(out_path.is_file());
+        assert!(std::fs::metadata(&out_path).unwrap().len() > 0);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

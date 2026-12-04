@@ -150,4 +150,8 @@ export const commands = {
   async exportProject(request: ExportRequest): Promise<void> {
     return invokeTyped<void>("export_project", { request });
   },
+
+  async cancelExport(): Promise<void> {
+    return invokeTyped<void>("cancel_export");
+  },
 };

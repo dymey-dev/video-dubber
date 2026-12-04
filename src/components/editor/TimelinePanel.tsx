@@ -27,9 +27,13 @@ import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { isTauriRuntime } from "@/lib/commands";
-import { formatTimecode, snapTimeMs } from "@/lib/timecode";
+import { clamp, formatTimecode, snapTimeMs } from "@/lib/timecode";
 import { cn } from "@/lib/utils";
-import { useEditor } from "@/store/editorStore";
+import {
+  resolveSameTrackNonOverlap,
+  useEditor,
+  type ClipLayerDropTarget,
+} from "@/store/editorStore";
 
 interface TimelinePanelProps {
   height: number;
@@ -38,7 +42,7 @@ interface TimelinePanelProps {
 
 const TRACK_HEADER_WIDTH = 200;
 
-function WaveformBars({ peaks }: { peaks: number[] }) {
+const WaveformBars = React.memo(function WaveformBars({ peaks }: { peaks: number[] }) {
   if (peaks.length === 0) return null;
   return (
     <div className="pointer-events-none absolute inset-x-1 bottom-1 top-4 flex items-center gap-[1px] overflow-hidden opacity-85">
@@ -51,7 +55,7 @@ function WaveformBars({ peaks }: { peaks: number[] }) {
       ))}
     </div>
   );
-}
+});
 
 export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
   const {
@@ -77,9 +81,27 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
   } = useEditor();
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const tracksContainerRef = useRef<HTMLDivElement | null>(null);
+  const trackRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const playheadRef = useRef<HTMLDivElement | null>(null);
   const timecodeRef = useRef<HTMLSpanElement | null>(null);
   const [snapGuideMs, setSnapGuideMs] = useState<number | null>(null);
+  const [dragState, setDragState] = useState<{
+    clipId: string;
+    origStartMs: number;
+    candidateStartMs: number;
+    resolvedStartMs: number;
+    durationMs: number;
+    deltaX: number;
+    deltaY: number;
+    target: ClipLayerDropTarget | null;
+    previewPositions: Map<string, number>;
+  } | null>(null);
+  const [trimState, setTrimState] = useState<{
+    clipId: string;
+    startMs: number;
+    durationMs: number;
+  } | null>(null);
   const [canSplitSelected, setCanSplitSelected] = useState<boolean>(() => {
     const t = getCurrentTimeMs();
     return (
@@ -96,7 +118,9 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
     const syncTimeUi = (ms: number) => {
       if (playheadRef.current) {
         const x = (ms / 1000) * zoomPxPerSec;
+        const scrollLeft = scrollRef.current?.scrollLeft ?? 0;
         playheadRef.current.style.transform = `translate3d(${x}px, 0, 0)`;
+        playheadRef.current.style.opacity = x < scrollLeft ? "0" : "1";
       }
       if (timecodeRef.current) {
         timecodeRef.current.textContent = formatTimecode(ms);
@@ -137,7 +161,7 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
     return points;
   };
 
-  const snapThresholdMs = Math.round((10 / zoomPxPerSec) * 1000);
+  const snapThresholdMs = clamp(Math.round((10 / zoomPxPerSec) * 1000), 60, 450);
 
   const clientXToMs = (clientX: number): number => {
     const el = scrollRef.current;
@@ -150,11 +174,20 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
   const handleRulerMouseDown = (e: React.MouseEvent) => {
     e.preventDefault();
     setCurrentTimeMs(clientXToMs(e.clientX));
+    let rafId: number | null = null;
+    let latestClientX = e.clientX;
 
     const onMove = (ev: MouseEvent) => {
-      setCurrentTimeMs(clientXToMs(ev.clientX));
+      latestClientX = ev.clientX;
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        setCurrentTimeMs(clientXToMs(latestClientX));
+      });
     };
     const onUp = () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      setCurrentTimeMs(clientXToMs(latestClientX));
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
@@ -162,36 +195,172 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
     window.addEventListener("mouseup", onUp);
   };
 
+  const resolveClipLayerTargetFromEntries = (
+    clientY: number,
+    clip: TimelineClip,
+    entries: { track: TimelineTrack; rect: DOMRect }[],
+    canSpawnNewLayer: boolean
+  ): ClipLayerDropTarget | null => {
+    if (entries.length === 0) return null;
+
+    const EDGE_ZONE = 10;
+    const first = entries[0];
+    const last = entries[entries.length - 1];
+
+    if (clientY < first.rect.top + EDGE_ZONE) {
+      if (canSpawnNewLayer) {
+        return { mode: "new-above", anchorTrackId: first.track.id };
+      }
+      return { mode: "existing", trackId: first.track.id };
+    }
+
+    if (clientY > last.rect.bottom - EDGE_ZONE) {
+      if (canSpawnNewLayer) {
+        return { mode: "new-below", anchorTrackId: last.track.id };
+      }
+      return { mode: "existing", trackId: last.track.id };
+    }
+
+    for (const { track, rect } of entries) {
+      if (clientY >= rect.top && clientY <= rect.bottom) {
+        if (canSpawnNewLayer && clientY < rect.top + 8) {
+          return { mode: "new-above", anchorTrackId: track.id };
+        }
+        if (canSpawnNewLayer && clientY > rect.bottom - 8) {
+          return { mode: "new-below", anchorTrackId: track.id };
+        }
+        return { mode: "existing", trackId: track.id };
+      }
+    }
+
+    return null;
+  };
+
   const startClipDrag = (e: React.MouseEvent, clip: TimelineClip) => {
     e.stopPropagation();
     selectClip(clip.id);
     const startX = e.clientX;
+    const startY = e.clientY;
+    const clipRect = e.currentTarget.getBoundingClientRect();
+    const tracksTop = tracksContainerRef.current?.getBoundingClientRect().top ?? -Infinity;
+    const minDeltaY = Math.min(0, tracksTop - clipRect.top);
     const origStartMs = clip.startMs;
+    const origClipsSnapshot = project.clips;
     const snapPoints = getSnapPoints(clip.id);
 
-    const onMove = (ev: MouseEvent) => {
-      const deltaMs = ((ev.clientX - startX) / zoomPxPerSec) * 1000;
+    // Pre-cache track bounding rects once on mousedown to avoid reflows during drag
+    const sameKindTracks = project.tracks.filter((t) => t.kind === clip.kind);
+    const hasOtherClipsOnTrack = project.clips.some(
+      (c) => c.trackId === clip.trackId && c.id !== clip.id
+    );
+    const canSpawnNewLayer = hasOtherClipsOnTrack || sameKindTracks.length > 1;
+    const cachedEntries = sameKindTracks
+      .map((t) => {
+        const el = trackRowRefs.current.get(t.id);
+        return el ? { track: t, rect: el.getBoundingClientRect() } : null;
+      })
+      .filter((entry): entry is { track: TimelineTrack; rect: DOMRect } => entry !== null);
+
+    let latestStartMs = origStartMs;
+    let latestTarget: ClipLayerDropTarget | null = { mode: "existing", trackId: clip.trackId };
+    let moved = false;
+    let rafId: number | null = null;
+    let lastClientX = startX;
+    let lastClientY = startY;
+
+    const processDragFrame = () => {
+      rafId = null;
+      const rawDx = lastClientX - startX;
+      const minDeltaX = -((origStartMs / 1000) * zoomPxPerSec);
+      const dx = Math.max(minDeltaX, rawDx);
+      const rawDy = lastClientY - startY;
+      const dy = Math.max(minDeltaY, rawDy);
+
+      const deltaMs = (dx / zoomPxPerSec) * 1000;
       let candidateStart = Math.max(0, Math.round(origStartMs + deltaMs));
+      let nextSnapGuide: number | null = null;
 
       if (snapEnabled) {
         const startSnap = snapTimeMs(candidateStart, snapPoints, snapThresholdMs);
         const endSnap = snapTimeMs(candidateStart + clip.durationMs, snapPoints, snapThresholdMs);
         if (startSnap.snappedTo !== null) {
           candidateStart = startSnap.snappedMs;
-          setSnapGuideMs(startSnap.snappedTo);
+          nextSnapGuide = startSnap.snappedTo;
         } else if (endSnap.snappedTo !== null) {
           candidateStart = Math.max(0, endSnap.snappedMs - clip.durationMs);
-          setSnapGuideMs(endSnap.snappedTo);
-        } else {
-          setSnapGuideMs(null);
+          nextSnapGuide = endSnap.snappedTo;
         }
       }
 
-      moveClip(clip.id, candidateStart);
+      latestStartMs = candidateStart;
+      latestTarget = resolveClipLayerTargetFromEntries(
+        lastClientY,
+        clip,
+        cachedEntries,
+        canSpawnNewLayer
+      );
+
+      let resolvedStartMs = candidateStart;
+      const previewPositions = new Map<string, number>();
+
+      if (latestTarget?.mode === "existing") {
+        const targetTrackId = latestTarget.trackId;
+        const simulated = origClipsSnapshot.map((c) =>
+          c.id === clip.id ? { ...c, trackId: targetTrackId, startMs: candidateStart } : c
+        );
+        const resolved = resolveSameTrackNonOverlap(simulated, clip.id, project.tracks);
+        for (const c of resolved) {
+          if (c.id === clip.id) {
+            resolvedStartMs = c.startMs;
+          } else if (c.trackId === targetTrackId) {
+            previewPositions.set(c.id, c.startMs);
+          }
+        }
+      }
+
+      setSnapGuideMs(nextSnapGuide);
+      setDragState({
+        clipId: clip.id,
+        origStartMs,
+        candidateStartMs: candidateStart,
+        resolvedStartMs,
+        durationMs: clip.durationMs,
+        deltaX: dx,
+        deltaY: dy,
+        target: latestTarget,
+        previewPositions,
+      });
+    };
+
+    const onMove = (ev: MouseEvent) => {
+      lastClientX = ev.clientX;
+      lastClientY = ev.clientY;
+      if (!moved && Math.hypot(lastClientX - startX, lastClientY - startY) < 3) return;
+      moved = true;
+      if (rafId === null) {
+        rafId = requestAnimationFrame(processDragFrame);
+      }
     };
 
     const onUp = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        if (moved) processDragFrame();
+      }
+      if (moved) {
+        moveClip(
+          clip.id,
+          latestStartMs,
+          undefined,
+          latestTarget &&
+            (latestTarget.mode !== "existing" || latestTarget.trackId !== clip.trackId)
+            ? latestTarget
+            : undefined,
+          true
+        );
+      }
       setSnapGuideMs(null);
+      setDragState(null);
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
@@ -210,24 +379,106 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
     const startX = e.clientX;
     const origBoundary = edge === "left" ? clip.startMs : clip.startMs + clip.durationMs;
     const snapPoints = getSnapPoints(clip.id);
+    const minDuration = 200;
+    const isExtendable =
+      clip.kind === "captions" ||
+      project.assets.find((a) => a.id === clip.assetId)?.kind === "image";
 
-    const onMove = (ev: MouseEvent) => {
-      const deltaMs = ((ev.clientX - startX) / zoomPxPerSec) * 1000;
+    const prevNeighborEnd =
+      clip.kind === "video"
+        ? project.clips
+            .filter(
+              (other) =>
+                other.trackId === clip.trackId &&
+                other.id !== clip.id &&
+                other.startMs + other.durationMs <= clip.startMs
+            )
+            .reduce((max, other) => Math.max(max, other.startMs + other.durationMs), 0)
+        : 0;
+
+    const nextNeighborStart =
+      clip.kind === "video"
+        ? project.clips
+            .filter(
+              (other) =>
+                other.trackId === clip.trackId &&
+                other.id !== clip.id &&
+                other.startMs >= clip.startMs + clip.durationMs
+            )
+            .reduce((min, other) => Math.min(min, other.startMs), Number.MAX_SAFE_INTEGER)
+        : Number.MAX_SAFE_INTEGER;
+
+    let latestCandidate = origBoundary;
+    let moved = false;
+    let rafId: number | null = null;
+    let lastClientX = startX;
+
+    const processTrimFrame = () => {
+      rafId = null;
+      const deltaMs = ((lastClientX - startX) / zoomPxPerSec) * 1000;
       let candidate = Math.max(0, Math.round(origBoundary + deltaMs));
+      let nextSnapGuide: number | null = null;
+
       if (snapEnabled) {
         const snapped = snapTimeMs(candidate, snapPoints, snapThresholdMs);
         if (snapped.snappedTo !== null) {
           candidate = snapped.snappedMs;
-          setSnapGuideMs(snapped.snappedTo);
-        } else {
-          setSnapGuideMs(null);
+          nextSnapGuide = snapped.snappedTo;
         }
       }
-      trimClip(clip.id, edge, candidate);
+
+      latestCandidate = candidate;
+      setSnapGuideMs(nextSnapGuide);
+
+      if (edge === "left") {
+        const clipEnd = clip.startMs + clip.durationMs;
+        const maxStart = clipEnd - minDuration;
+        const minStart = Math.max(
+          prevNeighborEnd,
+          isExtendable ? 0 : Math.max(0, clip.startMs - clip.sourceStartMs)
+        );
+        const clampedStart = clamp(candidate, minStart, maxStart);
+        setTrimState({
+          clipId: clip.id,
+          startMs: clampedStart,
+          durationMs: clipEnd - clampedStart,
+        });
+      } else {
+        const minEnd = clip.startMs + minDuration;
+        const maxEnd = Math.min(
+          nextNeighborStart,
+          isExtendable
+            ? Number.MAX_SAFE_INTEGER
+            : clip.startMs + (clip.sourceDurationMs - clip.sourceStartMs)
+        );
+        const clampedEnd = clamp(candidate, minEnd, maxEnd);
+        setTrimState({
+          clipId: clip.id,
+          startMs: clip.startMs,
+          durationMs: clampedEnd - clip.startMs,
+        });
+      }
+    };
+
+    const onMove = (ev: MouseEvent) => {
+      lastClientX = ev.clientX;
+      if (!moved && Math.abs(lastClientX - startX) < 2) return;
+      moved = true;
+      if (rafId === null) {
+        rafId = requestAnimationFrame(processTrimFrame);
+      }
     };
 
     const onUp = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        if (moved) processTrimFrame();
+      }
+      if (moved) {
+        trimClip(clip.id, edge, latestCandidate);
+      }
       setSnapGuideMs(null);
+      setTrimState(null);
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
@@ -382,13 +633,21 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
       </div>
 
       {/* Scrollable Tracks & Ruler */}
-      <div ref={scrollRef} className="relative flex-1 overflow-auto bg-background/60">
+      <div
+        ref={scrollRef}
+        onScroll={(e) => {
+          if (!playheadRef.current) return;
+          const x = (getCurrentTimeMs() / 1000) * zoomPxPerSec;
+          playheadRef.current.style.opacity = x < e.currentTarget.scrollLeft ? "0" : "1";
+        }}
+        className="relative flex-1 overflow-auto bg-background/60"
+      >
         <div style={{ width: TRACK_HEADER_WIDTH + trackWidthPx }} className="relative min-h-full">
           {/* Ruler row */}
-          <div className="sticky top-0 z-20 flex h-7 border-b border-border bg-card">
+          <div className="flex h-7">
             <div
               style={{ width: TRACK_HEADER_WIDTH }}
-              className="sticky left-0 z-30 flex shrink-0 items-center border-r border-border bg-card px-3"
+              className="sticky top-0 left-0 z-40 flex h-7 shrink-0 items-center border-r border-b border-border bg-card px-3"
             >
               <span ref={timecodeRef} className="tabular-timecode text-xs font-medium text-muted-foreground">
                 {formatTimecode(getCurrentTimeMs())}
@@ -397,7 +656,7 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
             <div
               onMouseDown={handleRulerMouseDown}
               style={{ width: trackWidthPx }}
-              className="relative h-full cursor-pointer bg-muted/40"
+              className="sticky top-0 z-10 h-7 cursor-pointer border-b border-border bg-card"
             >
               {ticks.map((sec) => (
                 <div
@@ -414,22 +673,65 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
           </div>
 
           {/* Tracks */}
-          <div className="relative flex flex-col">
+          <div ref={tracksContainerRef} className="relative flex flex-col">
             {project.tracks.map((track) => {
               const trackClips = project.clips.filter((c) => c.trackId === track.id);
               const isAudio = track.kind === "audio";
+              const isDropExisting =
+                dragState?.target?.mode === "existing" && dragState.target.trackId === track.id;
+              const isInsertAbove =
+                dragState?.target?.mode === "new-above" &&
+                dragState.target.anchorTrackId === track.id;
+              const isInsertBelow =
+                dragState?.target?.mode === "new-below" &&
+                dragState.target.anchorTrackId === track.id;
+              const ghostLeftPx = dragState
+                ? (dragState.resolvedStartMs / 1000) * zoomPxPerSec
+                : 0;
+              const ghostWidthPx = dragState
+                ? Math.max(24, (dragState.durationMs / 1000) * zoomPxPerSec)
+                : 0;
 
               return (
                 <div
                   key={track.id}
+                  ref={(el) => {
+                    if (el) trackRowRefs.current.set(track.id, el);
+                    else trackRowRefs.current.delete(track.id);
+                  }}
                   onDragOver={(e) => e.preventDefault()}
                   onDrop={(e) => handleTrackDrop(e, track)}
-                  className="flex min-h-14 border-b border-border bg-background/30"
+                  className={cn(
+                    "relative flex min-h-14 border-b border-border bg-background/30 transition-colors",
+                    isDropExisting && "bg-sky-500/5"
+                  )}
                 >
+                  {isInsertAbove && (
+                    <div className="pointer-events-none absolute top-0 right-0 left-0 z-30 h-0.5 bg-sky-400">
+                      <span className="absolute -top-2.5 left-2 rounded bg-sky-500 px-1.5 py-0.5 text-[9px] font-semibold text-white shadow">
+                        New layer
+                      </span>
+                      <div
+                        style={{ left: TRACK_HEADER_WIDTH + ghostLeftPx, width: ghostWidthPx }}
+                        className="absolute -top-2 h-4 rounded-sm border-2 border-dashed border-sky-400 bg-sky-400/25"
+                      />
+                    </div>
+                  )}
+                  {isInsertBelow && (
+                    <div className="pointer-events-none absolute right-0 bottom-0 left-0 z-30 h-0.5 bg-sky-400">
+                      <span className="absolute -bottom-2.5 left-2 rounded bg-sky-500 px-1.5 py-0.5 text-[9px] font-semibold text-white shadow">
+                        New layer
+                      </span>
+                      <div
+                        style={{ left: TRACK_HEADER_WIDTH + ghostLeftPx, width: ghostWidthPx }}
+                        className="absolute -bottom-2 h-4 rounded-sm border-2 border-dashed border-sky-400 bg-sky-400/25"
+                      />
+                    </div>
+                  )}
                   {/* Sticky Track Header */}
                   <div
                     style={{ width: TRACK_HEADER_WIDTH }}
-                    className="sticky left-0 z-20 flex shrink-0 flex-col justify-center gap-1 border-r border-border bg-card px-2.5 py-1.5"
+                    className="sticky left-0 z-30 flex shrink-0 flex-col justify-center gap-1 border-r border-border bg-card px-2.5 py-1.5"
                   >
                     <div className="flex items-center justify-between gap-1.5">
                       <div className="flex items-center gap-1.5 min-w-0">
@@ -521,9 +823,25 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
                     }}
                     className="relative flex-1 py-1.5"
                   >
+                    {isDropExisting && dragState && (
+                      <div
+                        style={{ left: ghostLeftPx, width: ghostWidthPx }}
+                        className="pointer-events-none absolute top-1.5 bottom-1.5 z-20 rounded-sm border-2 border-dashed border-sky-400 bg-sky-400/20"
+                      />
+                    )}
                     {trackClips.map((clip) => {
-                      const leftPx = (clip.startMs / 1000) * zoomPxPerSec;
-                      const widthPx = Math.max(24, (clip.durationMs / 1000) * zoomPxPerSec);
+                      const isDraggingThis = dragState?.clipId === clip.id;
+                      const isTrimmingThis = trimState?.clipId === clip.id;
+                      const displayStartMs = isTrimmingThis
+                        ? trimState.startMs
+                        : !isDraggingThis
+                          ? dragState?.previewPositions.get(clip.id) ?? clip.startMs
+                          : clip.startMs;
+                      const displayDurationMs = isTrimmingThis
+                        ? trimState.durationMs
+                        : clip.durationMs;
+                      const leftPx = (displayStartMs / 1000) * zoomPxPerSec;
+                      const widthPx = Math.max(24, (displayDurationMs / 1000) * zoomPxPerSec);
                       const isSelected = clip.id === selectedClipId;
                       const clipAsset = clip.assetId
                         ? project.assets.find((a) => a.id === clip.assetId)
@@ -545,17 +863,25 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
                       return (
                         <div
                           key={clip.id}
-                          style={{ left: leftPx, width: widthPx }}
+                          style={{
+                            left: leftPx,
+                            width: widthPx,
+                            transform: isDraggingThis
+                              ? `translate3d(${dragState.deltaX}px, ${dragState.deltaY}px, 0)`
+                              : undefined,
+                          }}
                           onMouseDown={(e) => startClipDrag(e, clip)}
                           className={cn(
                             "group absolute top-1.5 bottom-1.5 flex items-center overflow-hidden rounded-sm border text-xs transition-shadow cursor-grab active:cursor-grabbing",
+                            dragState && !isDraggingThis && "transition-[left] duration-75",
                             clip.kind === "captions" &&
                               "border-amber-400/70 bg-caption-clip text-caption-text",
                             clip.kind === "video" &&
                               "border-blue-300 bg-video-clip text-foreground",
                             clip.kind === "audio" &&
                               "border-teal-300 bg-audio-clip text-foreground",
-                            isSelected && "ring-2 ring-ring z-10"
+                            isSelected && "ring-2 ring-ring z-10",
+                            isDraggingThis && "z-40 opacity-95 shadow-xl ring-2 ring-sky-400"
                           )}
                         >
                           {/* Video / Image thumbnail strip */}
@@ -615,7 +941,7 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
           {snapGuideMs !== null && (
             <div
               style={{ left: TRACK_HEADER_WIDTH + (snapGuideMs / 1000) * zoomPxPerSec }}
-              className="pointer-events-none absolute top-0 bottom-0 z-30 w-px bg-amber-500"
+              className="pointer-events-none absolute top-0 bottom-0 z-[25] w-px bg-amber-500"
             />
           )}
 
@@ -626,7 +952,7 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
               left: TRACK_HEADER_WIDTH,
               transform: `translate3d(${(getCurrentTimeMs() / 1000) * zoomPxPerSec}px, 0, 0)`,
             }}
-            className="pointer-events-none absolute top-0 bottom-0 z-30 w-[1.5px] bg-primary will-change-transform"
+            className="pointer-events-none absolute top-0 bottom-0 z-[25] w-[1.5px] bg-primary will-change-transform"
           >
             <div className="absolute top-0 -left-[5px] size-2.5 rotate-45 rounded-[1px] bg-primary" />
           </div>

@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { writeTextFile } from "@tauri-apps/plugin-fs";
 import {
   CaptionsIcon,
+  CheckCircle2Icon,
   ChevronLeftIcon,
   ChevronRightIcon,
   DownloadIcon,
@@ -12,6 +14,14 @@ import {
   MoreHorizontalIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -56,6 +66,13 @@ export function ExportPopover({ children }: ExportPopoverProps) {
   const [fps, setFps] = useState("30");
   const [format, setFormat] = useState("mp4");
   const [isExporting, setIsExporting] = useState(false);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [confirmQuitOpen, setConfirmQuitOpen] = useState(false);
+  const [exportPercent, setExportPercent] = useState(0);
+  const [exportOutputPath, setExportOutputPath] = useState<string | null>(null);
+  const [exportState, setExportState] = useState<"exporting" | "success" | "error">("exporting");
+  const [exportErrorText, setExportErrorText] = useState<string | null>(null);
+  const cancelRequestedRef = useRef(false);
   const [submitMessage, setSubmitMessage] = useState<{
     kind: "success" | "error";
     text: string;
@@ -102,6 +119,7 @@ export function ExportPopover({ children }: ExportPopoverProps) {
   const runVideoOrGifExport = async (targetFormat: string, targetFps: number) => {
     setSubmitMessage(null);
     const safeName = (exportName.trim() || project.name || "export").replace(/[\\/:*?"<>|]/g, "_");
+    let unlistenProgress: (() => void) | null = null;
     try {
       let outputPath = `${safeName}.${targetFormat}`;
       if (isTauriRuntime()) {
@@ -119,7 +137,25 @@ export function ExportPopover({ children }: ExportPopoverProps) {
         outputPath = chosen;
       }
 
+      // Close popover and open centered export progress modal
+      cancelRequestedRef.current = false;
+      setOpen(false);
+      setMoreOpen(false);
+      setCaptionsOpen(false);
+      setExportOutputPath(outputPath);
+      setExportPercent(0);
+      setExportErrorText(null);
+      setExportState("exporting");
+      setConfirmQuitOpen(false);
+      setExportModalOpen(true);
       setIsExporting(true);
+
+      if (isTauriRuntime()) {
+        unlistenProgress = await listen<{ percent: number }>("export-progress", (event) => {
+          setExportPercent(event.payload.percent);
+        });
+      }
+
       await commands.exportProject({
         project,
         outputPath,
@@ -130,18 +166,32 @@ export function ExportPopover({ children }: ExportPopoverProps) {
           quality,
         },
       });
-      setSubmitMessage({
-        kind: "success",
-        text: `Exported to ${outputPath}`,
-      });
+
+      if (!cancelRequestedRef.current) {
+        setExportPercent(100);
+        setExportState("success");
+      }
     } catch (err) {
-      const appErr = normalizeAppError(err);
-      setSubmitMessage({
-        kind: "error",
-        text: appErr.details ? `${appErr.message} ${appErr.details}` : appErr.message,
-      });
+      if (cancelRequestedRef.current) {
+        setExportModalOpen(false);
+        setConfirmQuitOpen(false);
+      } else {
+        const appErr = normalizeAppError(err);
+        setExportState("error");
+        setExportErrorText(appErr.details ? `${appErr.message} ${appErr.details}` : appErr.message);
+      }
     } finally {
+      unlistenProgress?.();
       setIsExporting(false);
+    }
+  };
+
+  const handleConfirmQuitExport = async () => {
+    cancelRequestedRef.current = true;
+    setConfirmQuitOpen(false);
+    setExportModalOpen(false);
+    if (isTauriRuntime()) {
+      await commands.cancelExport().catch(() => {});
     }
   };
 
@@ -207,7 +257,8 @@ export function ExportPopover({ children }: ExportPopoverProps) {
   };
 
   return (
-    <Popover open={open} onOpenChange={handleOpenChange}>
+    <>
+      <Popover open={open} onOpenChange={handleOpenChange}>
       <PopoverTrigger asChild>{children}</PopoverTrigger>
       <PopoverContent
         align="end"
@@ -462,7 +513,7 @@ export function ExportPopover({ children }: ExportPopoverProps) {
               type="button"
               disabled={isExporting || project.clips.length === 0}
               onClick={() => void runVideoOrGifExport(format, Number(fps))}
-              className="mt-1 h-10 w-full rounded-xl bg-cyan-500 text-xs font-semibold text-white hover:bg-cyan-400"
+              className="mt-1 h-10 w-full rounded-xl text-xs font-semibold"
             >
               {isExporting && <Loader2Icon className="mr-1.5 size-3.5 animate-spin" />}
               {isExporting ? "Exporting..." : "Export"}
@@ -471,5 +522,140 @@ export function ExportPopover({ children }: ExportPopoverProps) {
         )}
       </PopoverContent>
     </Popover>
+
+    {/* Export Progress Modal */}
+    <Dialog
+      open={exportModalOpen}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && isExporting) {
+          setConfirmQuitOpen(true);
+          return;
+        }
+        setExportModalOpen(nextOpen);
+      }}
+    >
+      <DialogContent
+        className="max-w-2xl rounded-2xl border border-border bg-card p-5 text-foreground shadow-2xl"
+        onInteractOutside={(e) => {
+          if (isExporting) e.preventDefault();
+        }}
+      >
+        <DialogHeader className="pb-1">
+          <DialogTitle className="text-sm font-semibold">Download</DialogTitle>
+          <DialogDescription className="sr-only">
+            Video export progress and status
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="relative flex min-h-[340px] flex-col items-center justify-center overflow-hidden rounded-xl bg-black px-6 py-10 text-center text-white">
+          {coverThumbSrc && (
+            <img
+              src={coverThumbSrc}
+              alt=""
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 size-full object-cover opacity-15 blur-[2px]"
+              draggable={false}
+            />
+          )}
+
+          <div className="relative z-10 flex max-w-md flex-col items-center gap-3">
+            {exportState === "exporting" && (
+              <>
+                <div className="tabular-timecode text-5xl font-bold tracking-tight">
+                  {exportPercent.toFixed(1)}%
+                </div>
+                <div className="text-sm font-semibold">Exporting...</div>
+                <p className="text-xs leading-relaxed text-zinc-400">
+                  Rendering timeline, overlays, captions, and audio tracks.
+                  <br />
+                  Your video is being saved to disk.
+                </p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setConfirmQuitOpen(true)}
+                  className="mt-2 h-8 rounded-lg border-white/15 bg-zinc-900/90 px-4 text-xs font-medium text-white hover:bg-zinc-800 hover:text-white"
+                >
+                  Cancel
+                </Button>
+              </>
+            )}
+
+            {exportState === "success" && (
+              <>
+                <CheckCircle2Icon className="size-11 text-emerald-400" />
+                <div className="text-base font-semibold">Export complete!</div>
+                {exportOutputPath && (
+                  <p className="max-w-full break-all text-xs text-zinc-400">
+                    Saved to {exportOutputPath}
+                  </p>
+                )}
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => setExportModalOpen(false)}
+                  className="mt-2 h-8 rounded-lg px-5 text-xs font-semibold"
+                >
+                  Done
+                </Button>
+              </>
+            )}
+
+            {exportState === "error" && (
+              <>
+                <div className="text-base font-semibold text-red-400">Export failed</div>
+                {exportErrorText && (
+                  <p className="max-h-28 max-w-full overflow-y-auto break-words text-xs text-zinc-300">
+                    {exportErrorText}
+                  </p>
+                )}
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setExportModalOpen(false)}
+                  className="mt-2 h-8 rounded-lg border-white/15 bg-zinc-900/90 px-5 text-xs font-medium text-white hover:bg-zinc-800 hover:text-white"
+                >
+                  Close
+                </Button>
+              </>
+            )}
+          </div>
+        </div>
+      </DialogContent>
+    </Dialog>
+
+    {/* Confirm Quit Exporting Modal */}
+    <Dialog open={confirmQuitOpen} onOpenChange={setConfirmQuitOpen}>
+      <DialogContent className="max-w-sm rounded-2xl border border-border bg-card p-6 text-foreground shadow-2xl">
+        <DialogHeader>
+          <DialogTitle className="text-sm font-semibold">Quit exporting?</DialogTitle>
+          <DialogDescription className="text-xs text-muted-foreground">
+            Your video won&apos;t be saved.
+          </DialogDescription>
+        </DialogHeader>
+        <DialogFooter className="mt-3 flex justify-end gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setConfirmQuitOpen(false)}
+            className="h-8 rounded-lg px-4 text-xs"
+          >
+            Go back
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            onClick={() => void handleConfirmQuitExport()}
+            className="h-8 rounded-lg px-4 text-xs font-semibold"
+          >
+            Quit
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+    </>
   );
 }

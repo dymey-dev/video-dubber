@@ -18,6 +18,7 @@ import type { MediaAsset } from "@/bindings/MediaAsset";
 import type { ProjectDocument } from "@/bindings/ProjectDocument";
 import type { TimelineClip } from "@/bindings/TimelineClip";
 import type { TimelineTrack } from "@/bindings/TimelineTrack";
+import type { TrackKind } from "@/bindings/TrackKind";
 import type { VideoClipProps } from "@/bindings/VideoClipProps";
 import {
   commands,
@@ -29,6 +30,186 @@ import { createDefaultCaptionProps } from "@/lib/captionPresets";
 import { clamp } from "@/lib/timecode";
 
 export type ToolTab = "media" | "audio" | "text" | "captions" | "effects";
+
+export type ClipLayerDropTarget =
+  | { mode: "existing"; trackId: string }
+  | { mode: "new-above" | "new-below"; anchorTrackId: string };
+
+const TRACK_KIND_ORDER: Record<TrackKind, number> = {
+  captions: 0,
+  video: 1,
+  audio: 2,
+};
+
+function normalizeTrackOrder(tracks: TimelineTrack[]): TimelineTrack[] {
+  return [...tracks].sort((a, b) => TRACK_KIND_ORDER[a.kind] - TRACK_KIND_ORDER[b.kind]);
+}
+
+function pruneEmptyExtraTracks(
+  tracks: TimelineTrack[],
+  clips: TimelineClip[]
+): TimelineTrack[] {
+  const usedTrackIds = new Set(clips.map((c) => c.trackId));
+  const countsByKind: Record<TrackKind, number> = { captions: 0, video: 0, audio: 0 };
+  for (const t of tracks) {
+    countsByKind[t.kind] += 1;
+  }
+
+  const remaining: TimelineTrack[] = [];
+  const droppedByKind: Record<TrackKind, number> = { captions: 0, video: 0, audio: 0 };
+
+  for (const t of tracks) {
+    const isEmpty = !usedTrackIds.has(t.id);
+    const availableOfKind = countsByKind[t.kind] - droppedByKind[t.kind];
+    if (isEmpty && availableOfKind > 1) {
+      droppedByKind[t.kind] += 1;
+      continue;
+    }
+    remaining.push(t);
+  }
+
+  return normalizeTrackOrder(remaining);
+}
+
+function compactMagneticVideoTrack(
+  clips: TimelineClip[],
+  tracks: TimelineTrack[]
+): TimelineClip[] {
+  const videoTracks = tracks.filter((t) => t.kind === "video");
+  const baseTrack = videoTracks[videoTracks.length - 1];
+  if (!baseTrack) return clips;
+
+  const baseClips = clips
+    .filter((c) => c.trackId === baseTrack.id)
+    .sort((a, b) => a.startMs - b.startMs);
+
+  let cursor = 0;
+  const startMap = new Map<string, number>();
+  for (const c of baseClips) {
+    startMap.set(c.id, cursor);
+    cursor += c.durationMs;
+  }
+
+  return clips.map((c) => {
+    const nextStart = startMap.get(c.id);
+    return nextStart !== undefined && nextStart !== c.startMs
+      ? { ...c, startMs: nextStart }
+      : c;
+  });
+}
+
+export function resolveSameTrackNonOverlap(
+  clips: TimelineClip[],
+  activeClipId: string,
+  tracks: TimelineTrack[] = []
+): TimelineClip[] {
+  const active = clips.find((c) => c.id === activeClipId);
+  if (!active) return clips;
+
+  const videoTracks = tracks.filter((t) => t.kind === "video");
+  const baseVideoTrackId = videoTracks[videoTracks.length - 1]?.id;
+  const isMagneticBase = active.kind === "video" && active.trackId === baseVideoTrackId;
+
+  const others = clips
+    .filter((c) => c.trackId === active.trackId && c.id !== active.id)
+    .sort((a, b) => a.startMs - b.startMs);
+
+  if (isMagneticBase) {
+    // Pack existing clips flush from 0, then insert `active` at the closest slot by center
+    const packedOthers = others.map((c) => ({ ...c }));
+    let packCursor = 0;
+    for (const c of packedOthers) {
+      c.startMs = packCursor;
+      packCursor += c.durationMs;
+    }
+
+    const activeStart = Math.max(0, active.startMs);
+    let insertIdx = 0;
+    for (let i = 0; i < packedOthers.length; i++) {
+      const cCenter = packedOthers[i].startMs + packedOthers[i].durationMs / 2;
+      if (cCenter <= activeStart) {
+        insertIdx = i + 1;
+      }
+    }
+
+    const ordered: TimelineClip[] = [
+      ...packedOthers.slice(0, insertIdx),
+      { ...active },
+      ...packedOthers.slice(insertIdx),
+    ];
+
+    let cursor = 0;
+    const updatedMap = new Map<string, number>();
+    for (const c of ordered) {
+      updatedMap.set(c.id, cursor);
+      cursor += c.durationMs;
+    }
+
+    return clips.map((c) => {
+      const nextStart = updatedMap.get(c.id);
+      return nextStart !== undefined && nextStart !== c.startMs
+        ? { ...c, startMs: nextStart }
+        : c;
+    });
+  }
+
+  if (others.length === 0) return clips;
+
+  let activeStart = Math.max(0, active.startMs);
+
+  const before: TimelineClip[] = [];
+  const after: TimelineClip[] = [];
+
+  for (const c of others) {
+    const cCenter = c.startMs + c.durationMs / 2;
+    if (cCenter <= activeStart) {
+      before.push({ ...c });
+    } else {
+      after.push({ ...c });
+    }
+  }
+
+  let limitEnd = activeStart;
+  for (let i = before.length - 1; i >= 0; i--) {
+    const c = before[i];
+    if (c.startMs + c.durationMs > limitEnd) {
+      c.startMs = Math.max(0, limitEnd - c.durationMs);
+    }
+    limitEnd = c.startMs;
+  }
+
+  let cursor = 0;
+  for (const c of before) {
+    if (c.startMs < cursor) {
+      c.startMs = cursor;
+    }
+    cursor = c.startMs + c.durationMs;
+  }
+
+  if (cursor > activeStart) {
+    activeStart = cursor;
+  }
+
+  let afterCursor = activeStart + active.durationMs;
+  for (const c of after) {
+    if (c.startMs < afterCursor) {
+      c.startMs = afterCursor;
+    }
+    afterCursor = c.startMs + c.durationMs;
+  }
+
+  const updatedMap = new Map<string, number>();
+  updatedMap.set(active.id, activeStart);
+  for (const c of before) updatedMap.set(c.id, c.startMs);
+  for (const c of after) updatedMap.set(c.id, c.startMs);
+
+  return clips.map((c) => {
+    const nextStart = updatedMap.get(c.id);
+    return nextStart !== undefined && nextStart !== c.startMs
+      ? { ...c, startMs: nextStart }
+      : c;
+  });
+}
 
 export interface VoiceProfile {
   id: string;
@@ -170,7 +351,13 @@ interface EditorContextValue {
     syncSpeechAndText: boolean
   ) => Promise<void>;
   addAudioTrack: (role: AudioTrackRole) => void;
-  moveClip: (clipId: string, newStartMs: number, newTrackId?: string) => void;
+  moveClip: (
+    clipId: string,
+    newStartMs: number,
+    newTrackId?: string,
+    layerTarget?: ClipLayerDropTarget,
+    resolveOverlap?: boolean
+  ) => void;
   trimClip: (clipId: string, edge: "left" | "right", newBoundaryMs: number) => void;
   splitClipAtPlayhead: (clipId: string) => void;
   deleteClip: (clipId: string) => void;
@@ -549,10 +736,17 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
         waveformPeaks: asset.waveformPeaks,
       };
 
-      commitProject((prev) => ({
-        ...prev,
-        clips: [...prev.clips, newClip],
-      }));
+      commitProject((prev) => {
+        const nextClips = resolveSameTrackNonOverlap(
+          [...prev.clips, newClip],
+          newClipId,
+          prev.tracks
+        );
+        return {
+          ...prev,
+          clips: nextClips,
+        };
+      });
       setSelectedClipId(newClipId);
 
       // Generate real multi-frame thumbnail strip in the background for video clips
@@ -864,28 +1058,98 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
       };
       commitProject((prev) => ({
         ...prev,
-        tracks: [...prev.tracks, newTrack],
+        tracks: normalizeTrackOrder([...prev.tracks, newTrack]),
       }));
     },
     [commitProject]
   );
 
   const moveClip = useCallback(
-    (clipId: string, newStartMs: number, newTrackId?: string) => {
-      commitProject((prev) => ({
-        ...prev,
-        clips: prev.clips.map((c) => {
-          if (c.id !== clipId) return c;
-          const targetTrack = newTrackId
-            ? prev.tracks.find((t) => t.id === newTrackId && t.kind === c.kind)
-            : undefined;
-          return {
-            ...c,
-            startMs: Math.max(0, Math.round(newStartMs)),
-            trackId: targetTrack ? targetTrack.id : c.trackId,
-          };
-        }),
-      }));
+    (
+      clipId: string,
+      newStartMs: number,
+      newTrackId?: string,
+      layerTarget?: ClipLayerDropTarget,
+      resolveOverlap = false
+    ) => {
+      commitProject((prev) => {
+        const movingClip = prev.clips.find((c) => c.id === clipId);
+        if (!movingClip) return prev;
+
+        let nextTracks = prev.tracks;
+        let resolvedTrackId = movingClip.trackId;
+
+        if (layerTarget?.mode === "existing") {
+          const existing = prev.tracks.find(
+            (t) => t.id === layerTarget.trackId && t.kind === movingClip.kind
+          );
+          if (existing) {
+            resolvedTrackId = existing.id;
+          }
+        } else if (
+          layerTarget?.mode === "new-above" ||
+          layerTarget?.mode === "new-below"
+        ) {
+          const anchorIdx = prev.tracks.findIndex(
+            (t) => t.id === layerTarget.anchorTrackId && t.kind === movingClip.kind
+          );
+          if (anchorIdx !== -1) {
+            const anchor = prev.tracks[anchorIdx];
+            const kindLabel =
+              movingClip.kind === "video"
+                ? "Video"
+                : movingClip.kind === "captions"
+                  ? "Captions"
+                  : "Audio";
+            const sameKindCount = prev.tracks.filter((t) => t.kind === movingClip.kind).length;
+            const newTrack: TimelineTrack = {
+              id: `track-${movingClip.kind}-${crypto.randomUUID().slice(0, 8)}`,
+              name: `${kindLabel} ${sameKindCount + 1}`,
+              kind: movingClip.kind,
+              audioRole: anchor.audioRole,
+              muted: false,
+              solo: false,
+              volume: 100,
+            };
+            const insertIdx = layerTarget.mode === "new-above" ? anchorIdx : anchorIdx + 1;
+            nextTracks = [
+              ...prev.tracks.slice(0, insertIdx),
+              newTrack,
+              ...prev.tracks.slice(insertIdx),
+            ];
+            resolvedTrackId = newTrack.id;
+          }
+        } else if (newTrackId) {
+          const existing = prev.tracks.find(
+            (t) => t.id === newTrackId && t.kind === movingClip.kind
+          );
+          if (existing) {
+            resolvedTrackId = existing.id;
+          }
+        }
+
+        let nextClips = prev.clips.map((c) =>
+          c.id === clipId
+            ? {
+                ...c,
+                startMs: Math.max(0, Math.round(newStartMs)),
+                trackId: resolvedTrackId,
+              }
+            : c
+        );
+
+        const finalTracks = pruneEmptyExtraTracks(nextTracks, nextClips);
+        if (resolveOverlap) {
+          nextClips = resolveSameTrackNonOverlap(nextClips, clipId, finalTracks);
+          nextClips = compactMagneticVideoTrack(nextClips, finalTracks);
+        }
+
+        return {
+          ...prev,
+          tracks: finalTracks,
+          clips: nextClips,
+        };
+      });
     },
     [commitProject]
   );
@@ -905,7 +1169,21 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
           if (edge === "left") {
             const clipEnd = c.startMs + c.durationMs;
             const maxStart = clipEnd - minDuration;
-            const minStart = isExtendable ? 0 : Math.max(0, c.startMs - c.sourceStartMs);
+            const prevNeighborEnd =
+              c.kind === "video"
+                ? prev.clips
+                    .filter(
+                      (other) =>
+                        other.trackId === c.trackId &&
+                        other.id !== c.id &&
+                        other.startMs + other.durationMs <= c.startMs
+                    )
+                    .reduce((max, other) => Math.max(max, other.startMs + other.durationMs), 0)
+                : 0;
+            const minStart = Math.max(
+              prevNeighborEnd,
+              isExtendable ? 0 : Math.max(0, c.startMs - c.sourceStartMs)
+            );
             const clampedStart = clamp(rounded, minStart, maxStart);
             const delta = clampedStart - c.startMs;
             return {
@@ -916,10 +1194,23 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
             };
           } else {
             const minEnd = c.startMs + minDuration;
-            const maxEnd =
+            const nextNeighborStart =
+              c.kind === "video"
+                ? prev.clips
+                    .filter(
+                      (other) =>
+                        other.trackId === c.trackId &&
+                        other.id !== c.id &&
+                        other.startMs >= c.startMs + c.durationMs
+                    )
+                    .reduce((min, other) => Math.min(min, other.startMs), Number.MAX_SAFE_INTEGER)
+                : Number.MAX_SAFE_INTEGER;
+            const maxEnd = Math.min(
+              nextNeighborStart,
               isExtendable
                 ? Number.MAX_SAFE_INTEGER
-                : c.startMs + (c.sourceDurationMs - c.sourceStartMs);
+                : c.startMs + (c.sourceDurationMs - c.sourceStartMs)
+            );
             const clampedEnd = clamp(rounded, minEnd, maxEnd);
             return {
               ...c,
@@ -968,10 +1259,16 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
 
   const deleteClip = useCallback(
     (clipId: string) => {
-      commitProject((prev) => ({
-        ...prev,
-        clips: prev.clips.filter((c) => c.id !== clipId),
-      }));
+      commitProject((prev) => {
+        const filtered = prev.clips.filter((c) => c.id !== clipId);
+        const finalTracks = pruneEmptyExtraTracks(prev.tracks, filtered);
+        const nextClips = compactMagneticVideoTrack(filtered, finalTracks);
+        return {
+          ...prev,
+          tracks: finalTracks,
+          clips: nextClips,
+        };
+      });
       setSelectedClipId((curr) => (curr === clipId ? null : curr));
     },
     [commitProject]

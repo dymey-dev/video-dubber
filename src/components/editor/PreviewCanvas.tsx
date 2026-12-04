@@ -53,34 +53,34 @@ export function PreviewCanvas() {
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const videoRefs = useRef<Map<string, HTMLVideoElement>>(new Map());
   const timecodeRef = useRef<HTMLSpanElement | null>(null);
   const [stageSize, setStageSize] = useState<{ width: number; height: number }>({
     width: 220,
     height: 391,
   });
-  const [naturalSize, setNaturalSize] = useState<{
-    assetId: string;
-    width: number;
-    height: number;
-  } | null>(null);
+  const [naturalSizes, setNaturalSizes] = useState<
+    Record<string, { width: number; height: number }>
+  >({});
   const [videoErrorAssetId, setVideoErrorAssetId] = useState<string | null>(null);
   const [dragReadout, setDragReadout] = useState<string | null>(null);
 
-  const [activeVideoClipId, setActiveVideoClipId] = useState<string | null>(() => {
+  const [activeVideoClipIds, setActiveVideoClipIds] = useState<string[]>(() => {
     const t = getCurrentTimeMs();
-    return (
-      project.clips.find(
-        (c) => c.kind === "video" && t >= c.startMs && t < c.startMs + c.durationMs
-      )?.id ?? null
-    );
+    const trackOrder = new Map(project.tracks.map((tr, idx) => [tr.id, idx]));
+    return project.clips
+      .filter((c) => c.kind === "video" && t >= c.startMs && t < c.startMs + c.durationMs)
+      .sort((a, b) => (trackOrder.get(b.trackId) ?? 0) - (trackOrder.get(a.trackId) ?? 0))
+      .map((c) => c.id);
   });
   const [activeCaptionClipId, setActiveCaptionClipId] = useState<string | null>(() => {
     const t = getCurrentTimeMs();
+    const trackOrder = new Map(project.tracks.map((tr, idx) => [tr.id, idx]));
     return (
-      project.clips.find(
-        (c) => c.kind === "captions" && t >= c.startMs && t < c.startMs + c.durationMs
-      )?.id ?? null
+      project.clips
+        .filter((c) => c.kind === "captions" && t >= c.startMs && t < c.startMs + c.durationMs)
+        .sort((a, b) => (trackOrder.get(a.trackId) ?? 999) - (trackOrder.get(b.trackId) ?? 999))[0]
+        ?.id ?? null
     );
   });
 
@@ -113,10 +113,18 @@ export function PreviewCanvas() {
     return () => observer.disconnect();
   }, [targetRatio]);
 
-  const activeVideoClip = useMemo(
-    () => project.clips.find((c) => c.id === activeVideoClipId) ?? null,
-    [project.clips, activeVideoClipId]
-  );
+  const activeVideoClips = useMemo(() => {
+    const byId = new Map(project.clips.map((c) => [c.id, c]));
+    return activeVideoClipIds
+      .map((id) => byId.get(id))
+      .filter((c): c is NonNullable<typeof c> => Boolean(c));
+  }, [project.clips, activeVideoClipIds]);
+
+  const activeVideoClip = useMemo(() => {
+    if (activeVideoClips.length === 0) return null;
+    const selectedMatch = activeVideoClips.find((c) => c.id === selectedClipId);
+    return selectedMatch ?? activeVideoClips[activeVideoClips.length - 1];
+  }, [activeVideoClips, selectedClipId]);
 
   const activeVideoAsset = useMemo(() => {
     if (!activeVideoClip?.assetId) return null;
@@ -128,61 +136,60 @@ export function PreviewCanvas() {
     [project.clips, activeCaptionClipId]
   );
 
-  const videoTrack = useMemo(
-    () => project.tracks.find((t) => t.kind === "video") ?? null,
-    [project.tracks]
-  );
   const anyTrackSolo = useMemo(() => project.tracks.some((t) => t.solo), [project.tracks]);
 
-  const videoSrc = useMemo(() => {
-    if (!activeVideoAsset) return "";
-    return isTauriRuntime() ? convertFileSrc(activeVideoAsset.path) : activeVideoAsset.path;
-  }, [activeVideoAsset]);
-
-  // Keep active clips, timecode text, and <video> synchronized without 60fps React re-renders
+  // Keep active clips, timecode text, and <video> layers synchronized without 60fps React re-renders
   useEffect(() => {
     const syncAtTime = (ms: number) => {
       if (timecodeRef.current) {
         timecodeRef.current.textContent = formatTimecode(ms);
       }
 
-      const nextVideo =
-        project.clips.find(
-          (c) => c.kind === "video" && ms >= c.startMs && ms < c.startMs + c.durationMs
-        ) ?? null;
+      const trackOrder = new Map(project.tracks.map((tr, idx) => [tr.id, idx]));
+      const nextVideos = project.clips
+        .filter((c) => c.kind === "video" && ms >= c.startMs && ms < c.startMs + c.durationMs)
+        .sort((a, b) => (trackOrder.get(b.trackId) ?? 0) - (trackOrder.get(a.trackId) ?? 0));
       const nextCaption =
-        project.clips.find(
-          (c) => c.kind === "captions" && ms >= c.startMs && ms < c.startMs + c.durationMs
-        ) ?? null;
+        project.clips
+          .filter((c) => c.kind === "captions" && ms >= c.startMs && ms < c.startMs + c.durationMs)
+          .sort(
+            (a, b) => (trackOrder.get(a.trackId) ?? 999) - (trackOrder.get(b.trackId) ?? 999)
+          )[0] ?? null;
 
-      const nextVideoId = nextVideo?.id ?? null;
+      const nextVideoIds = nextVideos.map((c) => c.id);
       const nextCaptionId = nextCaption?.id ?? null;
-      setActiveVideoClipId((prev) => (prev === nextVideoId ? prev : nextVideoId));
+      setActiveVideoClipIds((prev) =>
+        prev.length === nextVideoIds.length && prev.every((id, i) => id === nextVideoIds[i])
+          ? prev
+          : nextVideoIds
+      );
       setActiveCaptionClipId((prev) => (prev === nextCaptionId ? prev : nextCaptionId));
 
-      const vid = videoRef.current;
-      if (!vid || !nextVideo || nextVideo.id !== activeVideoClip?.id || !videoSrc || activeVideoAsset?.kind === "image") {
-        return;
-      }
+      for (const nextVideo of nextVideos) {
+        const vid = videoRefs.current.get(nextVideo.id);
+        if (!vid) continue;
+        const elapsedMs = ms - nextVideo.startMs;
+        const desiredSec = (nextVideo.sourceStartMs + elapsedMs) / 1000;
+        const driftTolerance = isPlaying ? 0.35 : 0.04;
 
-      const elapsedMs = ms - nextVideo.startMs;
-      const desiredSec = (nextVideo.sourceStartMs + elapsedMs) / 1000;
-      const driftTolerance = isPlaying ? 0.35 : 0.04;
-
-      if (Math.abs(vid.currentTime - desiredSec) > driftTolerance) {
-        vid.currentTime = desiredSec;
+        if (Math.abs(vid.currentTime - desiredSec) > driftTolerance) {
+          vid.currentTime = desiredSec;
+        }
       }
     };
 
-    const vid = videoRef.current;
-    if (vid && activeVideoClip && videoSrc && activeVideoAsset?.kind !== "image") {
-      const trackAudible = videoTrack
+    const tracksById = new Map(project.tracks.map((t) => [t.id, t]));
+    for (const layerClip of activeVideoClips) {
+      const vid = videoRefs.current.get(layerClip.id);
+      if (!vid) continue;
+      const track = tracksById.get(layerClip.trackId) ?? null;
+      const trackAudible = track
         ? anyTrackSolo
-          ? videoTrack.solo && !videoTrack.muted
-          : !videoTrack.muted
+          ? track.solo && !track.muted
+          : !track.muted
         : true;
       vid.muted = !trackAudible;
-      vid.volume = clamp((videoTrack?.volume ?? 100) / 100, 0, 1);
+      vid.volume = clamp((track?.volume ?? 100) / 100, 0, 1);
 
       if (isPlaying) {
         if (vid.paused) {
@@ -197,11 +204,9 @@ export function PreviewCanvas() {
     return subscribeCurrentTime(syncAtTime);
   }, [
     project.clips,
-    activeVideoClip,
-    activeVideoAsset?.kind,
-    videoSrc,
+    project.tracks,
+    activeVideoClips,
     isPlaying,
-    videoTrack,
     anyTrackSolo,
     getCurrentTimeMs,
     subscribeCurrentTime,
@@ -215,11 +220,10 @@ export function PreviewCanvas() {
   const vp = activeVideoClip?.videoProps;
   const cp = activeCaptionClip?.captionProps;
 
-  const mediaBaseSize = useMemo(() => {
-    const assetW = activeVideoAsset?.width && activeVideoAsset.width > 0 ? activeVideoAsset.width : null;
-    const assetH = activeVideoAsset?.height && activeVideoAsset.height > 0 ? activeVideoAsset.height : null;
-    const matchedNatural =
-      naturalSize && naturalSize.assetId === activeVideoAsset?.id ? naturalSize : null;
+  const getMediaBaseSize = (asset: (typeof project.assets)[number] | null) => {
+    const assetW = asset?.width && asset.width > 0 ? asset.width : null;
+    const assetH = asset?.height && asset.height > 0 ? asset.height : null;
+    const matchedNatural = asset ? naturalSizes[asset.id] : undefined;
     const natW = matchedNatural?.width ?? assetW ?? stageSize.width;
     const natH = matchedNatural?.height ?? assetH ?? stageSize.height;
     const mediaRatio = natW > 0 && natH > 0 ? natW / natH : stageSize.width / stageSize.height;
@@ -231,7 +235,9 @@ export function PreviewCanvas() {
       width = height * mediaRatio;
     }
     return { width, height };
-  }, [activeVideoAsset?.id, activeVideoAsset?.width, activeVideoAsset?.height, naturalSize, stageSize.width, stageSize.height]);
+  };
+
+  const mediaBaseSize = getMediaBaseSize(activeVideoAsset);
 
   const getMediaCenter = (posX: number, posY: number) => {
     const rect = stageRef.current?.getBoundingClientRect();
@@ -242,17 +248,21 @@ export function PreviewCanvas() {
     };
   };
 
-  const startMoveDrag = (e: React.MouseEvent) => {
-    if (!activeVideoClip || !vp || e.button !== 0) return;
+  const startMoveDrag = (
+    e: React.MouseEvent,
+    targetClip = activeVideoClip
+  ) => {
+    const targetVp = targetClip?.videoProps;
+    if (!targetClip || !targetVp || e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
-    selectClip(activeVideoClip.id);
+    selectClip(targetClip.id);
 
-    const clipId = activeVideoClip.id;
+    const clipId = targetClip.id;
     const startX = e.clientX;
     const startY = e.clientY;
-    const origX = vp.positionX;
-    const origY = vp.positionY;
+    const origX = targetVp.positionX;
+    const origY = targetVp.positionY;
     let latestX = origX;
     let latestY = origY;
     let moved = false;
@@ -469,84 +479,108 @@ export function PreviewCanvas() {
                 }
               }}
             >
-              {activeVideoClip && videoSrc ? (
-                activeVideoAsset?.kind === "image" ||
-                videoErrorAssetId === activeVideoAsset?.id ? (
-                  <img
-                    key={activeVideoAsset?.id ?? activeVideoClip.id}
-                    src={
-                      activeVideoAsset?.kind === "image"
-                        ? videoSrc
-                        : activeVideoAsset?.thumbnailDataUrl ?? videoSrc
-                    }
-                    alt={activeVideoAsset?.name ?? activeVideoClip.name}
-                    draggable={false}
-                    onLoad={(e) => {
-                      const img = e.currentTarget;
-                      if (activeVideoAsset && img.naturalWidth > 0 && img.naturalHeight > 0) {
-                        setNaturalSize({
-                          assetId: activeVideoAsset.id,
-                          width: img.naturalWidth,
-                          height: img.naturalHeight,
-                        });
-                      }
-                    }}
-                    onMouseDown={startMoveDrag}
-                    style={{
-                      width: mediaBaseSize.width,
-                      height: mediaBaseSize.height,
-                      opacity: clamp((vp?.opacity ?? 100) / 100, 0, 1),
-                      transform: `translate(${vp?.positionX ?? 0}px, ${vp?.positionY ?? 0}px) scale(${
-                        (vp?.scale ?? 100) / 100
-                      }) rotate(${vp?.rotation ?? 0}deg)`,
-                    }}
-                    className="shrink-0 object-contain cursor-move"
-                  />
-                ) : (
-                  <video
-                    key={activeVideoAsset?.id ?? activeVideoClip.id}
-                    ref={videoRef}
-                    src={videoSrc}
-                    poster={activeVideoAsset?.thumbnailDataUrl ?? undefined}
-                    playsInline
-                    preload="auto"
-                    onLoadedMetadata={(e) => {
-                      const vid = e.currentTarget;
-                      if (activeVideoAsset && vid.videoWidth > 0 && vid.videoHeight > 0) {
-                        setNaturalSize({
-                          assetId: activeVideoAsset.id,
-                          width: vid.videoWidth,
-                          height: vid.videoHeight,
-                        });
-                      }
-                      const desiredSec =
-                        (activeVideoClip.sourceStartMs +
-                          Math.max(0, getCurrentTimeMs() - activeVideoClip.startMs)) /
-                        1000;
-                      if (Math.abs(vid.currentTime - desiredSec) > 0.04) {
-                        vid.currentTime = desiredSec;
-                      }
-                      if (isPlaying && vid.paused) {
-                        vid.play().catch(() => {});
-                      }
-                    }}
-                    onError={() => {
-                      if (activeVideoAsset) {
-                        setVideoErrorAssetId(activeVideoAsset.id);
-                      }
-                    }}
-                    onMouseDown={startMoveDrag}
-                    style={{
-                      width: mediaBaseSize.width,
-                      height: mediaBaseSize.height,
-                      opacity: clamp((vp?.opacity ?? 100) / 100, 0, 1),
-                      transform: `translate(${vp?.positionX ?? 0}px, ${vp?.positionY ?? 0}px) scale(${
-                        (vp?.scale ?? 100) / 100
-                      }) rotate(${vp?.rotation ?? 0}deg)`,
-                    }}
-                    className="shrink-0 object-contain cursor-move"
-                  />
-                )
+              {activeVideoClips.length > 0 ? (
+                activeVideoClips.map((layerClip) => {
+                  const layerAsset = layerClip.assetId
+                    ? project.assets.find((a) => a.id === layerClip.assetId) ?? null
+                    : null;
+                  if (!layerAsset) return null;
+                  const layerSrc = isTauriRuntime()
+                    ? convertFileSrc(layerAsset.path)
+                    : layerAsset.path;
+                  const layerVp = layerClip.videoProps;
+                  const layerSize = getMediaBaseSize(layerAsset);
+                  const isImageOrFallback =
+                    layerAsset.kind === "image" || videoErrorAssetId === layerAsset.id;
+
+                  if (isImageOrFallback) {
+                    return (
+                      <img
+                        key={layerClip.id}
+                        src={
+                          layerAsset.kind === "image"
+                            ? layerSrc
+                            : layerAsset.thumbnailDataUrl ?? layerSrc
+                        }
+                        alt={layerAsset.name}
+                        draggable={false}
+                        onLoad={(e) => {
+                          const img = e.currentTarget;
+                          if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                            setNaturalSizes((prev) => ({
+                              ...prev,
+                              [layerAsset.id]: {
+                                width: img.naturalWidth,
+                                height: img.naturalHeight,
+                              },
+                            }));
+                          }
+                        }}
+                        onMouseDown={(e) => startMoveDrag(e, layerClip)}
+                        style={{
+                          width: layerSize.width,
+                          height: layerSize.height,
+                          opacity: clamp((layerVp?.opacity ?? 100) / 100, 0, 1),
+                          transform: `translate(${layerVp?.positionX ?? 0}px, ${
+                            layerVp?.positionY ?? 0
+                          }px) scale(${(layerVp?.scale ?? 100) / 100}) rotate(${
+                            layerVp?.rotation ?? 0
+                          }deg)`,
+                        }}
+                        className="absolute shrink-0 object-contain cursor-move"
+                      />
+                    );
+                  }
+
+                  return (
+                    <video
+                      key={layerClip.id}
+                      ref={(el) => {
+                        if (el) videoRefs.current.set(layerClip.id, el);
+                        else videoRefs.current.delete(layerClip.id);
+                      }}
+                      src={layerSrc}
+                      poster={layerAsset.thumbnailDataUrl ?? undefined}
+                      playsInline
+                      preload="auto"
+                      onLoadedMetadata={(e) => {
+                        const vid = e.currentTarget;
+                        if (vid.videoWidth > 0 && vid.videoHeight > 0) {
+                          setNaturalSizes((prev) => ({
+                            ...prev,
+                            [layerAsset.id]: {
+                              width: vid.videoWidth,
+                              height: vid.videoHeight,
+                            },
+                          }));
+                        }
+                        const desiredSec =
+                          (layerClip.sourceStartMs +
+                            Math.max(0, getCurrentTimeMs() - layerClip.startMs)) /
+                          1000;
+                        if (Math.abs(vid.currentTime - desiredSec) > 0.04) {
+                          vid.currentTime = desiredSec;
+                        }
+                        if (isPlaying && vid.paused) {
+                          vid.play().catch(() => {});
+                        }
+                      }}
+                      onError={() => setVideoErrorAssetId(layerAsset.id)}
+                      onMouseDown={(e) => startMoveDrag(e, layerClip)}
+                      style={{
+                        width: layerSize.width,
+                        height: layerSize.height,
+                        opacity: clamp((layerVp?.opacity ?? 100) / 100, 0, 1),
+                        transform: `translate(${layerVp?.positionX ?? 0}px, ${
+                          layerVp?.positionY ?? 0
+                        }px) scale(${(layerVp?.scale ?? 100) / 100}) rotate(${
+                          layerVp?.rotation ?? 0
+                        }deg)`,
+                      }}
+                      className="absolute shrink-0 object-contain cursor-move"
+                    />
+                  );
+                })
               ) : (
                 <div className="flex flex-col items-center justify-center gap-1 px-4 text-center">
                   <span className="text-xs font-medium text-muted-foreground">No media</span>
@@ -613,7 +647,7 @@ export function PreviewCanvas() {
             </div>
 
             {/* Direct transform gizmo (scale corners, move interior, rotate bottom handle) */}
-            {activeVideoClip && videoSrc && isVideoClipSelected && vp && (
+            {activeVideoClip && activeVideoAsset && isVideoClipSelected && vp && (
               <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
                 <div
                   style={{

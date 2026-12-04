@@ -132,7 +132,19 @@ fn format_tts_error(stderr: &str, fallback_msg: &str) -> AppError {
 }
 
 #[tauri::command]
-pub fn list_tts_voices() -> Result<ListTtsVoicesResponse, AppError> {
+pub async fn list_tts_voices() -> Result<ListTtsVoicesResponse, AppError> {
+    tauri::async_runtime::spawn_blocking(list_tts_voices_sync)
+        .await
+        .map_err(|e| {
+            AppError::new(
+                ErrorCode::InternalError,
+                "TTS voice list background task failed.",
+                Some(e.to_string()),
+            )
+        })?
+}
+
+pub fn list_tts_voices_sync() -> Result<ListTtsVoicesResponse, AppError> {
     let script = "import asyncio, json, edge_tts; print(json.dumps(asyncio.run(edge_tts.list_voices())))";
     let output = hidden_python()
         .args(["-c", script])
@@ -200,7 +212,21 @@ fn strip_gender_tags(input: &str) -> String {
 }
 
 #[tauri::command]
-pub fn synthesize_speech(
+pub async fn synthesize_speech(
+    request: SynthesizeSpeechRequest,
+) -> Result<SynthesizeSpeechResponse, AppError> {
+    tauri::async_runtime::spawn_blocking(move || synthesize_speech_sync(request))
+        .await
+        .map_err(|e| {
+            AppError::new(
+                ErrorCode::InternalError,
+                "TTS synthesis background task failed.",
+                Some(e.to_string()),
+            )
+        })?
+}
+
+pub fn synthesize_speech_sync(
     request: SynthesizeSpeechRequest,
 ) -> Result<SynthesizeSpeechResponse, AppError> {
     let raw_text = request.text.trim();

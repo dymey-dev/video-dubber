@@ -171,7 +171,19 @@ pub fn parse_txt(content: &str) -> Vec<CaptionCue> {
 }
 
 #[tauri::command]
-pub fn import_captions(request: ImportCaptionsRequest) -> Result<ImportCaptionsResponse, AppError> {
+pub async fn import_captions(request: ImportCaptionsRequest) -> Result<ImportCaptionsResponse, AppError> {
+    tauri::async_runtime::spawn_blocking(move || import_captions_sync(request))
+        .await
+        .map_err(|e| {
+            AppError::new(
+                ErrorCode::InternalError,
+                "Caption import background task failed.",
+                Some(e.to_string()),
+            )
+        })?
+}
+
+pub fn import_captions_sync(request: ImportCaptionsRequest) -> Result<ImportCaptionsResponse, AppError> {
     let trimmed = request.path.trim();
     if trimmed.is_empty() {
         return Err(AppError::validation("Caption file path cannot be empty."));

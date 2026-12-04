@@ -483,7 +483,8 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
 
   const setCurrentTimeMs = useCallback(
     (ms: number) => {
-      emitCurrentTime(Math.max(0, Math.round(ms)));
+      const maxMs = totalDurationRef.current;
+      emitCurrentTime(Math.min(maxMs, Math.max(0, Math.round(ms))));
     },
     [emitCurrentTime]
   );
@@ -508,6 +509,12 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
       setIsPlayingState(false);
     }
   }, [hasPlayableMedia, isPlaying]);
+
+  useEffect(() => {
+    if (currentTimeRef.current > totalDurationMs) {
+      emitCurrentTime(totalDurationMs);
+    }
+  }, [totalDurationMs, emitCurrentTime]);
 
   // Shared project clock loop (no React re-render per frame)
   useEffect(() => {

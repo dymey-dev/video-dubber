@@ -427,26 +427,51 @@ fn export_project_with_progress(
     let mut filter_lines: Vec<String> = Vec::new();
     let mut input_idx: usize = 0;
 
-    // 1. Base black canvas
-    filter_lines.push(format!(
-        "color=c=black:s={}x{}:r={}:d={:.3}[vbase]",
-        out_w, out_h, fps, total_sec
-    ));
-    let mut last_video_label = "vbase".to_string();
-
     // 2. Visual clips (video + image) + embedded video audio
     let mut audio_mix_labels: Vec<String> = Vec::new();
 
-    for (idx, clip) in visual_clips.iter().enumerate() {
-        let Some(asset_id) = clip.asset_id.as_deref() else {
-            continue;
-        };
-        let Some(asset) = request.project.assets.iter().find(|a| a.id == asset_id) else {
-            return Err(AppError::validation(format!(
-                "Missing media asset for clip '{}'.",
-                clip.name
-            )));
-        };
+    // Detect fast paths for single full-frame video (stream-copy when no captions/transforms, or direct yuv420p without rgba+overlay)
+    let single_video_asset = if visual_clips.len() == 1 {
+        let clip = visual_clips[0];
+        let asset = clip
+            .asset_id
+            .as_deref()
+            .and_then(|id| request.project.assets.iter().find(|a| a.id == id));
+        asset.map(|a| (clip, a))
+    } else {
+        None
+    };
+
+    let is_single_default_video = single_video_asset
+        .map(|(clip, asset)| {
+            let vp = clip.video_props.clone().unwrap_or_default();
+            asset.kind == MediaKind::Video
+                && clip.start_ms == 0
+                && (total_duration_ms - clip.duration_ms).abs() <= 50
+                && vp.position_x.abs() < 0.01
+                && vp.position_y.abs() < 0.01
+                && (vp.scale - 100.0).abs() < 0.01
+                && vp.rotation.abs() < 0.01
+                && vp.opacity >= 99.9
+        })
+        .unwrap_or(false);
+
+    let can_copy_video = is_single_default_video
+        && format_lower != "gif"
+        && caption_clips.is_empty()
+        && single_video_asset
+            .map(|(clip, asset)| {
+                clip.source_start_ms == 0
+                    && (clip.duration_ms - asset.duration_ms).abs() <= 200
+                    && asset.width == Some(out_w)
+                    && asset.height == Some(out_h)
+            })
+            .unwrap_or(false);
+
+    let mut last_video_label = String::new();
+
+    if can_copy_video {
+        let (clip, asset) = single_video_asset.unwrap();
         if !Path::new(&asset.path).is_file() {
             return Err(AppError::new(
                 ErrorCode::FileNotFound,
@@ -454,89 +479,178 @@ fn export_project_with_progress(
                 None,
             ));
         }
-
-        let start_sec = (clip.start_ms as f64) / 1000.0;
         let dur_sec = (clip.duration_ms as f64) / 1000.0;
-        let end_sec = start_sec + dur_sec;
-        let source_start_sec = (clip.source_start_ms as f64) / 1000.0;
-
         let cur_in = input_idx;
         input_idx += 1;
 
-        match asset.kind {
-            MediaKind::Image => {
-                ffmpeg_args.push("-loop".to_string());
-                ffmpeg_args.push("1".to_string());
-                ffmpeg_args.push("-t".to_string());
-                ffmpeg_args.push(format!("{:.3}", dur_sec));
-                ffmpeg_args.push("-i".to_string());
-                ffmpeg_args.push(asset.path.clone());
-            }
-            MediaKind::Video => {
-                ffmpeg_args.push("-ss".to_string());
-                ffmpeg_args.push(format!("{:.3}", source_start_sec));
-                ffmpeg_args.push("-t".to_string());
-                ffmpeg_args.push(format!("{:.3}", dur_sec));
-                ffmpeg_args.push("-i".to_string());
-                ffmpeg_args.push(asset.path.clone());
-            }
-            MediaKind::Audio => continue,
-        }
+        ffmpeg_args.push("-i".to_string());
+        ffmpeg_args.push(asset.path.clone());
 
-        let vp = clip.video_props.clone().unwrap_or_default();
-        let scale_factor = (vp.scale / 100.0).clamp(0.1, 3.0);
-        let opacity = (vp.opacity / 100.0).clamp(0.0, 1.0);
-        let dx = vp.position_x * coord_scale;
-        let dy = vp.position_y * coord_scale;
-
-        let mut vchain = format!(
-            "[{}:v]scale=w='max(2,trunc(iw*min({}/iw,{}/ih)*{:.4}/2)*2)':h='max(2,trunc(ih*min({}/iw,{}/ih)*{:.4}/2)*2)':flags=lanczos,format=rgba",
-            cur_in, out_w, out_h, scale_factor, out_w, out_h, scale_factor
-        );
-
-        if opacity < 0.999 {
-            let _ = write!(vchain, ",colorchannelmixer=aa={:.3}", opacity);
-        }
-
-        if vp.rotation.abs() > 0.01 {
-            let rad = vp.rotation.to_radians();
-            let _ = write!(
-                vchain,
-                ",rotate={:.6}:c=none:ow=rotw({:.6}):oh=roth({:.6})",
-                rad, rad, rad
-            );
-        }
-
-        let clip_label = format!("vclip_{}", idx);
-        let _ = write!(
-            vchain,
-            ",fps={},setpts=PTS-STARTPTS+{:.3}/TB[{}]",
-            fps, start_sec, clip_label
-        );
-        filter_lines.push(vchain);
-
-        let next_label = format!("vcomp_{}", idx);
-        filter_lines.push(format!(
-            "[{}][{}]overlay=x='(W-w)/2+{:.1}':y='(H-h)/2+{:.1}':enable='between(t,{:.3},{:.3})':eof_action=pass[{}]",
-            last_video_label, clip_label, dx, dy, start_sec, end_sec, next_label
-        ));
-        last_video_label = next_label;
-
-        if asset.kind == MediaKind::Video && asset.has_audio {
+        if asset.has_audio {
             let (audible, track_vol) = track_audible(&clip.track_id);
             if audible && track_vol > 0.001 {
-                let a_label = format!("vaud_{}", idx);
+                let a_label = "vaud_0".to_string();
                 filter_lines.push(format!(
-                    "[{}:a]atrim=0:{:.3},asetpts=PTS-STARTPTS,volume={:.3},adelay={}|{},aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[{}]",
-                    cur_in, dur_sec, track_vol, clip.start_ms, clip.start_ms, a_label
+                    "[{}:a]atrim=0:{:.3},asetpts=PTS-STARTPTS,volume={:.3},aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[{}]",
+                    cur_in, dur_sec, track_vol, a_label
                 ));
                 audio_mix_labels.push(format!("[{}]", a_label));
+            }
+        }
+    } else if is_single_default_video && format_lower != "gif" {
+        let (clip, asset) = single_video_asset.unwrap();
+        if !Path::new(&asset.path).is_file() {
+            return Err(AppError::new(
+                ErrorCode::FileNotFound,
+                format!("Media file not found: {}", asset.path),
+                None,
+            ));
+        }
+        let dur_sec = (clip.duration_ms as f64) / 1000.0;
+        let source_start_sec = (clip.source_start_ms as f64) / 1000.0;
+        let cur_in = input_idx;
+        input_idx += 1;
+
+        ffmpeg_args.push("-ss".to_string());
+        ffmpeg_args.push(format!("{:.3}", source_start_sec));
+        ffmpeg_args.push("-t".to_string());
+        ffmpeg_args.push(format!("{:.3}", dur_sec));
+        ffmpeg_args.push("-i".to_string());
+        ffmpeg_args.push(asset.path.clone());
+
+        if asset.width == Some(out_w) && asset.height == Some(out_h) {
+            filter_lines.push(format!(
+                "[{}:v]fps={},setpts=PTS-STARTPTS[vdirect]",
+                cur_in, fps
+            ));
+        } else {
+            filter_lines.push(format!(
+                "[{}:v]scale=w='max(2,trunc(iw*min({}/iw,{}/ih)/2)*2)':h='max(2,trunc(ih*min({}/iw,{}/ih)/2)*2)':flags=bicubic,pad={}:{}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps={},setpts=PTS-STARTPTS[vdirect]",
+                cur_in, out_w, out_h, out_w, out_h, out_w, out_h, fps
+            ));
+        }
+        last_video_label = "vdirect".to_string();
+
+        if asset.has_audio {
+            let (audible, track_vol) = track_audible(&clip.track_id);
+            if audible && track_vol > 0.001 {
+                let a_label = "vaud_0".to_string();
+                filter_lines.push(format!(
+                    "[{}:a]atrim=0:{:.3},asetpts=PTS-STARTPTS,volume={:.3},aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[{}]",
+                    cur_in, dur_sec, track_vol, a_label
+                ));
+                audio_mix_labels.push(format!("[{}]", a_label));
+            }
+        }
+    } else {
+        // 1. Base black canvas
+        filter_lines.push(format!(
+            "color=c=black:s={}x{}:r={}:d={:.3}[vbase]",
+            out_w, out_h, fps, total_sec
+        ));
+        last_video_label = "vbase".to_string();
+
+        for (idx, clip) in visual_clips.iter().enumerate() {
+            let Some(asset_id) = clip.asset_id.as_deref() else {
+                continue;
+            };
+            let Some(asset) = request.project.assets.iter().find(|a| a.id == asset_id) else {
+                return Err(AppError::validation(format!(
+                    "Missing media asset for clip '{}'.",
+                    clip.name
+                )));
+            };
+            if !Path::new(&asset.path).is_file() {
+                return Err(AppError::new(
+                    ErrorCode::FileNotFound,
+                    format!("Media file not found: {}", asset.path),
+                    None,
+                ));
+            }
+
+            let start_sec = (clip.start_ms as f64) / 1000.0;
+            let dur_sec = (clip.duration_ms as f64) / 1000.0;
+            let end_sec = start_sec + dur_sec;
+            let source_start_sec = (clip.source_start_ms as f64) / 1000.0;
+
+            let cur_in = input_idx;
+            input_idx += 1;
+
+            match asset.kind {
+                MediaKind::Image => {
+                    ffmpeg_args.push("-loop".to_string());
+                    ffmpeg_args.push("1".to_string());
+                    ffmpeg_args.push("-t".to_string());
+                    ffmpeg_args.push(format!("{:.3}", dur_sec));
+                    ffmpeg_args.push("-i".to_string());
+                    ffmpeg_args.push(asset.path.clone());
+                }
+                MediaKind::Video => {
+                    ffmpeg_args.push("-ss".to_string());
+                    ffmpeg_args.push(format!("{:.3}", source_start_sec));
+                    ffmpeg_args.push("-t".to_string());
+                    ffmpeg_args.push(format!("{:.3}", dur_sec));
+                    ffmpeg_args.push("-i".to_string());
+                    ffmpeg_args.push(asset.path.clone());
+                }
+                MediaKind::Audio => continue,
+            }
+
+            let vp = clip.video_props.clone().unwrap_or_default();
+            let scale_factor = (vp.scale / 100.0).clamp(0.1, 3.0);
+            let opacity = (vp.opacity / 100.0).clamp(0.0, 1.0);
+            let dx = vp.position_x * coord_scale;
+            let dy = vp.position_y * coord_scale;
+
+            let mut vchain = format!(
+                "[{}:v]scale=w='max(2,trunc(iw*min({}/iw,{}/ih)*{:.4}/2)*2)':h='max(2,trunc(ih*min({}/iw,{}/ih)*{:.4}/2)*2)':flags=bicubic,format=rgba",
+                cur_in, out_w, out_h, scale_factor, out_w, out_h, scale_factor
+            );
+
+            if opacity < 0.999 {
+                let _ = write!(vchain, ",colorchannelmixer=aa={:.3}", opacity);
+            }
+
+            if vp.rotation.abs() > 0.01 {
+                let rad = vp.rotation.to_radians();
+                let _ = write!(
+                    vchain,
+                    ",rotate={:.6}:c=none:ow=rotw({:.6}):oh=roth({:.6})",
+                    rad, rad, rad
+                );
+            }
+
+            let clip_label = format!("vclip_{}", idx);
+            let _ = write!(
+                vchain,
+                ",fps={},setpts=PTS-STARTPTS+{:.3}/TB[{}]",
+                fps, start_sec, clip_label
+            );
+            filter_lines.push(vchain);
+
+            let next_label = format!("vcomp_{}", idx);
+            filter_lines.push(format!(
+                "[{}][{}]overlay=x='(W-w)/2+{:.1}':y='(H-h)/2+{:.1}':enable='between(t,{:.3},{:.3})':eof_action=pass[{}]",
+                last_video_label, clip_label, dx, dy, start_sec, end_sec, next_label
+            ));
+            last_video_label = next_label;
+
+            if asset.kind == MediaKind::Video && asset.has_audio {
+                let (audible, track_vol) = track_audible(&clip.track_id);
+                if audible && track_vol > 0.001 {
+                    let a_label = format!("vaud_{}", idx);
+                    filter_lines.push(format!(
+                        "[{}:a]atrim=0:{:.3},asetpts=PTS-STARTPTS,volume={:.3},adelay={}|{},aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[{}]",
+                        cur_in, dur_sec, track_vol, clip.start_ms, clip.start_ms, a_label
+                    ));
+                    audio_mix_labels.push(format!("[{}]", a_label));
+                }
             }
         }
     }
 
     // 3. Caption burn-in via ASS subtitles
-    if !caption_clips.is_empty() {
+    if !can_copy_video && !caption_clips.is_empty() {
         let ass_content = build_ass_subtitles(&caption_clips, out_w, out_h, coord_scale);
         let ass_path = work_dir.join("captions.ass");
         fs::write(&ass_path, ass_content).map_err(|e| {
@@ -556,13 +670,15 @@ fn export_project_with_progress(
     }
 
     // Finalize pixel format for H.264 muxing or GIF palette
-    if format_lower == "gif" {
-        filter_lines.push(format!(
-            "[{}]split[vgif0][vgif1];[vgif0]palettegen[vpal];[vgif1][vpal]paletteuse[vout]",
-            last_video_label
-        ));
-    } else {
-        filter_lines.push(format!("[{}]format=yuv420p[vout]", last_video_label));
+    if !can_copy_video {
+        if format_lower == "gif" {
+            filter_lines.push(format!(
+                "[{}]split[vgif0][vgif1];[vgif0]palettegen[vpal];[vgif1][vpal]paletteuse[vout]",
+                last_video_label
+            ));
+        } else {
+            filter_lines.push(format!("[{}]format=yuv420p[vout]", last_video_label));
+        }
     }
 
     // 4. Dedicated Audio clips
@@ -670,9 +786,9 @@ fn export_project_with_progress(
 
     // 6. Muxing [vout] + [aout] into target container
     let (crf, preset, audio_bitrate) = match request.settings.quality.trim().to_ascii_lowercase().as_str() {
-        "draft" => ("28", "veryfast", "128k"),
-        "medium" => ("23", "medium", "192k"),
-        _ => ("18", "slow", "256k"),
+        "draft" => ("26", "ultrafast", "128k"),
+        "medium" => ("22", "veryfast", "192k"),
+        _ => ("18", "fast", "256k"),
     };
 
     if let Some(parent) = Path::new(out_path_str).parent() {
@@ -692,6 +808,32 @@ fn export_project_with_progress(
             "-loop".to_string(),
             "0".to_string(),
         ]);
+    } else if can_copy_video {
+        ffmpeg_args.extend([
+            "-/filter_complex".to_string(),
+            filter_script_path.to_string_lossy().to_string(),
+            "-map".to_string(),
+            "0:v:0".to_string(),
+            "-map".to_string(),
+            "[aout]".to_string(),
+            "-t".to_string(),
+            format!("{:.3}", total_sec),
+            "-c:v".to_string(),
+            "copy".to_string(),
+            "-c:a".to_string(),
+            "aac".to_string(),
+            "-b:a".to_string(),
+            audio_bitrate.to_string(),
+            "-ar".to_string(),
+            "48000".to_string(),
+            "-ac".to_string(),
+            "2".to_string(),
+        ]);
+
+        if format_lower == "mp4" {
+            ffmpeg_args.push("-movflags".to_string());
+            ffmpeg_args.push("+faststart".to_string());
+        }
     } else {
         ffmpeg_args.extend([
             "-/filter_complex".to_string(),

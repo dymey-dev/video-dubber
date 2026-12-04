@@ -145,13 +145,21 @@ export function PreviewCanvas() {
         timecodeRef.current.textContent = formatTimecode(ms);
       }
 
+      const lookupMs =
+        totalDurationMs > 0 && ms >= totalDurationMs ? Math.max(0, totalDurationMs - 1) : ms;
+
       const trackOrder = new Map(project.tracks.map((tr, idx) => [tr.id, idx]));
       const nextVideos = project.clips
-        .filter((c) => c.kind === "video" && ms >= c.startMs && ms < c.startMs + c.durationMs)
+        .filter(
+          (c) => c.kind === "video" && lookupMs >= c.startMs && lookupMs < c.startMs + c.durationMs
+        )
         .sort((a, b) => (trackOrder.get(b.trackId) ?? 0) - (trackOrder.get(a.trackId) ?? 0));
       const nextCaption =
         project.clips
-          .filter((c) => c.kind === "captions" && ms >= c.startMs && ms < c.startMs + c.durationMs)
+          .filter(
+            (c) =>
+              c.kind === "captions" && lookupMs >= c.startMs && lookupMs < c.startMs + c.durationMs
+          )
           .sort(
             (a, b) => (trackOrder.get(a.trackId) ?? 999) - (trackOrder.get(b.trackId) ?? 999)
           )[0] ?? null;
@@ -168,7 +176,7 @@ export function PreviewCanvas() {
       for (const nextVideo of nextVideos) {
         const vid = videoRefs.current.get(nextVideo.id);
         if (!vid) continue;
-        const elapsedMs = ms - nextVideo.startMs;
+        const elapsedMs = Math.max(0, lookupMs - nextVideo.startMs);
         const desiredSec = (nextVideo.sourceStartMs + elapsedMs) / 1000;
         const driftTolerance = isPlaying ? 0.35 : 0.04;
 
@@ -205,6 +213,7 @@ export function PreviewCanvas() {
   }, [
     project.clips,
     project.tracks,
+    totalDurationMs,
     activeVideoClips,
     isPlaying,
     anyTrackSolo,

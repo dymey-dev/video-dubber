@@ -1,5 +1,6 @@
 use crate::error::{AppError, ErrorCode};
-use crate::media::import_single_media_path;
+use crate::export::build_atempo_chain;
+use crate::media::{import_single_media_path, resolve_binary};
 use crate::types::{
     ListTtsVoicesResponse, SynthesizeSpeechRequest, SynthesizeSpeechResponse, TtsVoice,
 };
@@ -14,6 +15,104 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn hidden_bin(program: &str) -> Command {
+    let mut cmd = Command::new(resolve_binary(program));
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+fn wav_duration_ms(path: &str) -> Option<i64> {
+    let len = fs::metadata(path).ok()?.len();
+    if len <= 44 {
+        return None;
+    }
+    // Output WAVs are fixed 48kHz stereo 16-bit PCM = 192,000 bytes/sec (192 bytes/ms).
+    let pcm_bytes = len - 44;
+    let ms = (pcm_bytes / 192) as i64;
+    if ms <= 0 { None } else { Some(ms) }
+}
+
+fn trim_tts_silence_to_wav(raw_mp3: &str, out_wav: &str) -> bool {
+    let trim_ok = hidden_bin("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            raw_mp3,
+            "-af",
+            "silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.03,areverse,silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.05,areverse",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+            out_wav,
+        ])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    if trim_ok && wav_duration_ms(out_wav).unwrap_or(0) >= 120 {
+        return true;
+    }
+
+    hidden_bin("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            raw_mp3,
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+            out_wav,
+        ])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn time_stretch_wav_to_slot(in_wav: &str, out_wav: &str, raw_ms: i64, max_allowed_ms: i64) -> bool {
+    let speed = (raw_ms as f64 / max_allowed_ms as f64).clamp(0.85, 1.65);
+    let max_sec = (max_allowed_ms as f64) / 1000.0;
+    let fade_out_start = (max_sec - 0.020).max(0.0);
+    let filter = format!(
+        "{},afade=t=in:st=0:d=0.012,afade=t=out:st={:.3}:d=0.020",
+        build_atempo_chain(speed),
+        fade_out_start
+    );
+
+    hidden_bin("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            in_wav,
+            "-af",
+            &filter,
+            "-t",
+            &format!("{:.3}", max_sec),
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+            out_wav,
+        ])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
 
 fn hidden_python() -> Command {
     let mut cmd = Command::new("python");
@@ -208,7 +307,17 @@ fn strip_gender_tags(input: &str) -> String {
         rest = after_bracket;
     }
     out.push_str(rest);
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    let cleaned: String = out
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[tauri::command]
@@ -255,31 +364,32 @@ pub fn synthesize_speech_sync(
         )
     })?;
 
-    let out_path = tts_dir.join(format!("tts_{}.mp3", Uuid::new_v4()));
-    let out_str = out_path.to_string_lossy().to_string();
+    let raw_mp3_path = tts_dir.join(format!("tts_raw_{}.mp3", Uuid::new_v4()));
+    let raw_mp3_str = raw_mp3_path.to_string_lossy().to_string();
 
     let payload = serde_json::json!({
         "text": cleaned_text,
         "voice": voice,
         "rate": request.rate.as_deref().map(str::trim).filter(|r| !r.is_empty()),
-        "out": out_str,
+        "out": raw_mp3_str,
     });
 
     let script = r#"
-import asyncio, json, sys, time, edge_tts
+import asyncio, json, random, sys, time, edge_tts
 p = json.loads(sys.stdin.buffer.read().decode('utf-8'))
 t = p['text'].encode('utf-8', 'ignore').decode('utf-8').strip()
 kw = {'rate': p['rate']} if p.get('rate') else {}
+delays = [1.0, 2.0, 3.5, 5.0]
 last_err = None
-for attempt in range(3):
+for attempt in range(5):
     try:
         asyncio.run(edge_tts.Communicate(t, p['voice'], **kw).save(p['out']))
         last_err = None
         break
     except Exception as e:
         last_err = e
-        if attempt < 2:
-            time.sleep(0.6 * (attempt + 1))
+        if attempt < len(delays):
+            time.sleep(delays[attempt] + random.uniform(0.0, 0.5))
 if last_err is not None:
     raise last_err
 "#;
@@ -318,9 +428,41 @@ if last_err is not None:
         ));
     }
 
-    let mut asset = import_single_media_path(&out_str)?;
+    let trimmed_wav_path = tts_dir.join(format!("tts_trim_{}.wav", Uuid::new_v4()));
+    let trimmed_wav_str = trimmed_wav_path.to_string_lossy().to_string();
+    let mut final_path_str = raw_mp3_str.clone();
+    let mut ext_label = "mp3";
+
+    if trim_tts_silence_to_wav(&raw_mp3_str, &trimmed_wav_str) {
+        let _ = fs::remove_file(&raw_mp3_path);
+        final_path_str = trimmed_wav_str.clone();
+        ext_label = "wav";
+
+        if request.fit_to_slot {
+            if let (Some(raw_ms), Some(max_allowed)) =
+                (wav_duration_ms(&trimmed_wav_str), request.max_duration_ms)
+            {
+                let max_allowed_ms = max_allowed.max(250);
+                if raw_ms > max_allowed_ms {
+                    let fitted_wav_path = tts_dir.join(format!("tts_fit_{}.wav", Uuid::new_v4()));
+                    let fitted_wav_str = fitted_wav_path.to_string_lossy().to_string();
+                    if time_stretch_wav_to_slot(
+                        &trimmed_wav_str,
+                        &fitted_wav_str,
+                        raw_ms,
+                        max_allowed_ms,
+                    ) {
+                        let _ = fs::remove_file(&trimmed_wav_path);
+                        final_path_str = fitted_wav_str;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut asset = import_single_media_path(&final_path_str)?;
     let snippet: String = cleaned_text.chars().take(24).collect();
-    asset.name = format!("TTS - {}.mp3", snippet);
+    asset.name = format!("TTS - {}.{}", snippet, ext_label);
 
     Ok(SynthesizeSpeechResponse { asset })
 }

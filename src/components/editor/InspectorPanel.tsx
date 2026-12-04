@@ -327,6 +327,8 @@ function CaptionTtsTab({
     applyVoiceProfileToAllCaptions,
     updateClipProps,
     generateCaptionTts,
+    ttsGenerating,
+    ttsProgress,
     reportError,
   } = useEditor();
   const [voices, setVoices] = useState<TtsVoice[]>(() => cachedTtsVoices ?? []);
@@ -341,8 +343,8 @@ function CaptionTtsTab({
   const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
   const [profileNameInput, setProfileNameInput] = useState("");
   const [profileVoiceInput, setProfileVoiceInput] = useState("");
-  const [syncSpeechAndText, setSyncSpeechAndText] = useState(true);
-  const [isGenerating, setIsGenerating] = useState(false);
+  const [fitToSlot, setFitToSlot] = useState(true);
+  const [syncSpeechAndText, setSyncSpeechAndText] = useState(false);
   const [previewingVoice, setPreviewingVoice] = useState<string | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
 
@@ -401,6 +403,9 @@ function CaptionTtsTab({
         text: sampleText,
         voice: voiceShortName,
         rate: null,
+        targetDurationMs: null,
+        maxDurationMs: null,
+        fitToSlot: false,
       });
       previewAudioRef.current?.pause();
       const audio = new Audio(convertFileSrc(res.asset.path));
@@ -468,30 +473,30 @@ function CaptionTtsTab({
 
   const handleApplySelected = async () => {
     const voiceToUse = activeProfile?.voiceShortName || selectedVoice;
-    if (!voiceToUse || isGenerating) return;
-    setIsGenerating(true);
-    try {
-      await generateCaptionTts([clipId], voiceToUse, syncSpeechAndText);
-    } finally {
-      setIsGenerating(false);
-    }
+    if (!voiceToUse || ttsGenerating) return;
+    await generateCaptionTts(
+      [clipId],
+      voiceToUse,
+      !fitToSlot && syncSpeechAndText,
+      fitToSlot
+    );
   };
 
   const handleApplyAll = async () => {
     const fallbackVoice = activeProfile?.voiceShortName || selectedVoice;
-    if (!fallbackVoice || isGenerating) return;
+    if (!fallbackVoice || ttsGenerating) return;
     const allCaptionIds = project.clips
       .filter((c) => c.kind === "captions")
       .sort((a, b) => a.startMs - b.startMs)
       .map((c) => c.id);
     if (allCaptionIds.length === 0) return;
 
-    setIsGenerating(true);
-    try {
-      await generateCaptionTts(allCaptionIds, fallbackVoice, syncSpeechAndText);
-    } finally {
-      setIsGenerating(false);
-    }
+    await generateCaptionTts(
+      allCaptionIds,
+      fallbackVoice,
+      !fitToSlot && syncSpeechAndText,
+      fitToSlot
+    );
   };
 
   return (
@@ -753,37 +758,68 @@ function CaptionTtsTab({
         )}
       </div>
 
-      {/* Sync speech and text */}
-      <label className="flex items-center gap-2 border-t border-border pt-2.5 text-xs text-muted-foreground cursor-pointer select-none">
-        <input
-          type="checkbox"
-          checked={syncSpeechAndText}
-          onChange={(e) => setSyncSpeechAndText(e.target.checked)}
-          className="size-3.5 rounded border-input accent-primary cursor-pointer"
-        />
-        <span>Sync speech and text</span>
-      </label>
+      {/* Dubbing slot timing */}
+      <div className="flex flex-col gap-1.5 border-t border-border pt-2.5">
+        <label className="flex items-start gap-2 text-xs text-foreground cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={fitToSlot}
+            onChange={(e) => {
+              const checked = e.target.checked;
+              setFitToSlot(checked);
+              if (checked) setSyncSpeechAndText(false);
+            }}
+            className="mt-0.5 size-3.5 rounded border-input accent-primary cursor-pointer"
+          />
+          <div className="flex flex-col">
+            <span className="font-medium">Fit audio to caption slot</span>
+            <span className="text-[10px] text-muted-foreground">
+              Trims silence &amp; time-stretches speech (atempo) to avoid overlap
+            </span>
+          </div>
+        </label>
+
+        <label
+          className={cn(
+            "flex items-center gap-2 text-xs text-muted-foreground select-none",
+            fitToSlot ? "opacity-50 cursor-not-allowed" : "cursor-pointer"
+          )}
+        >
+          <input
+            type="checkbox"
+            disabled={fitToSlot}
+            checked={!fitToSlot && syncSpeechAndText}
+            onChange={(e) => setSyncSpeechAndText(e.target.checked)}
+            className="size-3.5 rounded border-input accent-primary cursor-pointer disabled:cursor-not-allowed"
+          />
+          <span>Resize caption to speech length</span>
+        </label>
+      </div>
 
       <div className="flex gap-1.5">
         <Button
           variant="default"
           size="sm"
-          disabled={(!activeProfile && !selectedVoice) || isGenerating}
+          disabled={(!activeProfile && !selectedVoice) || ttsGenerating}
           onClick={() => void handleApplySelected()}
           className="flex-1"
         >
-          {isGenerating ? (
+          {ttsGenerating ? (
             <Loader2Icon className="size-3.5 animate-spin" data-icon="inline-start" />
           ) : (
             <Volume2Icon className="size-3.5" data-icon="inline-start" />
           )}
-          {isGenerating ? "Generating..." : "Generate speech"}
+          {ttsGenerating
+            ? ttsProgress && ttsProgress.total > 1
+              ? `Generating ${ttsProgress.completed}/${ttsProgress.total}...`
+              : "Generating..."
+            : "Generate speech"}
         </Button>
 
         <Button
           variant="secondary"
           size="sm"
-          disabled={(!activeProfile && !selectedVoice) || isGenerating}
+          disabled={(!activeProfile && !selectedVoice) || ttsGenerating}
           onClick={() => void handleApplyAll()}
         >
           All

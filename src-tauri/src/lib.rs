@@ -340,6 +340,9 @@ mod tests {
             text: "   ".to_string(),
             voice: "en-US-AriaNeural".to_string(),
             rate: None,
+            target_duration_ms: None,
+            max_duration_ms: None,
+            fit_to_slot: false,
         })
         .unwrap_err();
         assert_eq!(err_text.code, ErrorCode::ValidationError);
@@ -348,6 +351,9 @@ mod tests {
             text: "Hello".to_string(),
             voice: "".to_string(),
             rate: None,
+            target_duration_ms: None,
+            max_duration_ms: None,
+            fit_to_slot: false,
         })
         .unwrap_err();
         assert_eq!(err_voice.code, ErrorCode::ValidationError);

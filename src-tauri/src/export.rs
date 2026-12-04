@@ -248,7 +248,7 @@ fn build_ass_override_tags(
     tags
 }
 
-fn build_atempo_chain(speed: f64) -> String {
+pub(crate) fn build_atempo_chain(speed: f64) -> String {
     let mut remaining = speed.clamp(0.2, 4.0);
     let mut parts = Vec::new();
     while remaining > 2.0 {

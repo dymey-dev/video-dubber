@@ -348,8 +348,12 @@ interface EditorContextValue {
   generateCaptionTts: (
     clipIds: string[],
     voiceShortName: string,
-    syncSpeechAndText: boolean
+    syncSpeechAndText: boolean,
+    fitToSlot?: boolean,
+    onProgress?: (completed: number, total: number) => void
   ) => Promise<void>;
+  ttsGenerating: boolean;
+  ttsProgress: { completed: number; total: number } | null;
   addAudioTrack: (role: AudioTrackRole) => void;
   moveClip: (
     clipId: string,
@@ -394,8 +398,12 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
   const [zoomPxPerSec, setZoomPxPerSecState] = useState<number>(60);
   const [snapEnabled, setSnapEnabled] = useState<boolean>(true);
   const [isImporting, setIsImporting] = useState<boolean>(false);
+  const [ttsGenerating, setTtsGenerating] = useState<boolean>(false);
+  const [ttsProgress, setTtsProgress] = useState<{ completed: number; total: number } | null>(null);
   const [errorBanner, setErrorBanner] = useState<AppError | null>(null);
   const [voiceProfiles, setVoiceProfiles] = useState<VoiceProfile[]>(() => loadVoiceProfiles());
+
+  const ttsGeneratingRef = useRef(false);
 
   const voiceProfilesRef = useRef(voiceProfiles);
   voiceProfilesRef.current = voiceProfiles;
@@ -893,7 +901,15 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
   }, [commitProject]);
 
   const generateCaptionTts = useCallback(
-    async (clipIds: string[], voiceShortName: string, syncSpeechAndText: boolean) => {
+    async (
+      clipIds: string[],
+      voiceShortName: string,
+      syncSpeechAndText: boolean,
+      fitToSlot = true,
+      onProgress?: (completed: number, total: number) => void
+    ) => {
+      if (ttsGeneratingRef.current) return;
+      ttsGeneratingRef.current = true;
       try {
         if (!isTauriRuntime()) {
           setErrorBanner({
@@ -904,31 +920,41 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
           return;
         }
 
-        const targets = projectRef.current.clips.filter(
-          (c) => c.kind === "captions" && clipIds.includes(c.id)
-        );
+        const allCaptionsSorted = projectRef.current.clips
+          .filter((c) => c.kind === "captions")
+          .sort((a, b) => a.startMs - b.startMs);
+
+        const targets = allCaptionsSorted.filter((c) => clipIds.includes(c.id));
         if (targets.length === 0) return;
 
-        const results: {
-          captionId: string;
-          startMs: number;
-          asset: MediaAsset;
-        }[] = [];
+        setTtsGenerating(true);
+        setTtsProgress({ completed: 0, total: targets.length });
+        onProgress?.(0, targets.length);
+
+        const snapshotBeforeBatch = projectRef.current;
+        let successCount = 0;
+        let completedCount = 0;
         let firstError: AppError | null = null;
         let failedCount = 0;
+        const retryTargets: TimelineClip[] = [];
 
-        for (let i = 0; i < targets.length; i += 1) {
-          const cap = targets[i];
+        const synthesizeAndPlace = async (cap: TimelineClip): Promise<boolean> => {
           const rawText = (cap.captionProps?.text || cap.name).trim();
           const spokenText = rawText
             .replace(/\[(male|female)\]/gi, "")
+            .replace(/[\u200B-\u200D\uFEFF]/g, " ")
             .replace(/\s+/g, " ")
             .trim();
-          if (!spokenText || !/[\p{L}\p{N}]/u.test(spokenText)) continue;
 
-          if (i > 0 && targets.length > 1) {
-            await new Promise((resolve) => setTimeout(resolve, 150));
+          if (!spokenText || !/[\p{L}\p{N}]/u.test(spokenText)) {
+            return true;
           }
+
+          const capIdx = allCaptionsSorted.findIndex((c) => c.id === cap.id);
+          const nextCap = capIdx >= 0 ? allCaptionsSorted[capIdx + 1] : undefined;
+          const maxDurationMs = nextCap
+            ? Math.max(250, nextCap.startMs - cap.startMs - 80)
+            : null;
 
           const profileId = cap.captionProps?.voiceProfileId;
           const profile = profileId
@@ -940,91 +966,147 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
             DEFAULT_VOICE_PROFILES[0].voiceShortName;
           const resolvedRate = profile?.rate ?? null;
 
-          try {
-            const res = await commands.synthesizeSpeech({
-              text: spokenText,
-              voice: resolvedVoice,
-              rate: resolvedRate,
-            });
-            results.push({
-              captionId: cap.id,
+          const res = await commands.synthesizeSpeech({
+            text: spokenText,
+            voice: resolvedVoice,
+            rate: resolvedRate,
+            targetDurationMs: Math.max(250, cap.durationMs),
+            maxDurationMs,
+            fitToSlot,
+          });
+          successCount += 1;
+
+          // Place each generated audio clip on the timeline immediately as it completes
+          updateProjectTransient((prev) => {
+            let voiceoverTrack = prev.tracks.find(
+              (t) => t.kind === "audio" && t.audioRole === "voiceover"
+            );
+            let nextTracks = prev.tracks;
+            if (!voiceoverTrack) {
+              voiceoverTrack = {
+                id: `track-voiceover-${crypto.randomUUID().slice(0, 8)}`,
+                name: "Voiceover",
+                kind: "audio",
+                audioRole: "voiceover",
+                muted: false,
+                solo: false,
+                volume: 100,
+              };
+              nextTracks = [...prev.tracks, voiceoverTrack];
+            }
+
+            const newAudioClip: TimelineClip = {
+              id: crypto.randomUUID(),
+              trackId: voiceoverTrack.id,
+              assetId: res.asset.id,
+              kind: "audio",
+              name: res.asset.name,
               startMs: cap.startMs,
-              asset: res.asset,
-            });
-          } catch (err) {
-            failedCount += 1;
-            if (!firstError) {
-              firstError = normalizeAppError(err);
+              durationMs: res.asset.durationMs,
+              sourceStartMs: 0,
+              sourceDurationMs: res.asset.durationMs,
+              videoProps: null,
+              audioProps: { volume: 100, fadeInMs: 0, fadeOutMs: 0, speed: 1, preservePitch: false },
+              captionProps: null,
+              thumbnails: [],
+              waveformPeaks: res.asset.waveformPeaks,
+            };
+
+            // Remove previous voiceover clip at this regenerated caption slot to prevent overlap
+            const filteredPrevClips = prev.clips.filter(
+              (c) =>
+                !(
+                  c.trackId === voiceoverTrack!.id &&
+                  c.kind === "audio" &&
+                  Math.abs(c.startMs - cap.startMs) <= 40
+                )
+            );
+
+            const updatedClips = syncSpeechAndText
+              ? filteredPrevClips.map((c) =>
+                  c.id === cap.id ? { ...c, durationMs: res.asset.durationMs } : c
+                )
+              : filteredPrevClips;
+
+            return {
+              ...prev,
+              tracks: nextTracks,
+              assets: [...prev.assets, res.asset],
+              clips: [...updatedClips, newAudioClip],
+            };
+          });
+          return true;
+        };
+
+        let nextIndex = 0;
+        const concurrency = Math.min(3, targets.length);
+
+        const runWorker = async () => {
+          while (true) {
+            const idx = nextIndex;
+            nextIndex += 1;
+            if (idx >= targets.length) break;
+
+            const cap = targets[idx];
+            try {
+              await synthesizeAndPlace(cap);
+              completedCount += 1;
+              setTtsProgress({ completed: completedCount, total: targets.length });
+              onProgress?.(completedCount, targets.length);
+            } catch {
+              retryTargets.push(cap);
+              await new Promise((resolve) => setTimeout(resolve, 600));
+            }
+          }
+        };
+
+        await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+
+        // Pass 2: sequentially retry any captions that hit transient Edge TTS throttling
+        if (retryTargets.length > 0) {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          for (let i = 0; i < retryTargets.length; i += 1) {
+            const cap = retryTargets[i];
+            if (i > 0) {
+              await new Promise((resolve) => setTimeout(resolve, 400));
+            }
+            try {
+              await synthesizeAndPlace(cap);
+            } catch (err) {
+              failedCount += 1;
+              if (!firstError) {
+                const rawText = (cap.captionProps?.text || cap.name).trim();
+                const snippet = rawText.length > 40 ? `${rawText.slice(0, 40)}...` : rawText;
+                const normalized = normalizeAppError(err);
+                firstError = {
+                  ...normalized,
+                  details: `${normalized.details ?? normalized.message} ("${snippet}")`,
+                };
+              }
+            } finally {
+              completedCount += 1;
+              setTtsProgress({ completed: completedCount, total: targets.length });
+              onProgress?.(completedCount, targets.length);
             }
           }
         }
 
-        if (results.length === 0) {
+        if (successCount > 0) {
+          setPast((p) => [...p.slice(-(MAX_HISTORY - 1)), snapshotBeforeBatch]);
+          setFuture([]);
+        }
+
+        if (successCount === 0) {
           if (firstError) {
             setErrorBanner(firstError);
           }
           return;
         }
 
-        commitProject((prev) => {
-          let voiceoverTrack = prev.tracks.find(
-            (t) => t.kind === "audio" && t.audioRole === "voiceover"
-          );
-          let nextTracks = prev.tracks;
-          if (!voiceoverTrack) {
-            voiceoverTrack = {
-              id: `track-voiceover-${crypto.randomUUID().slice(0, 8)}`,
-              name: "Voiceover",
-              kind: "audio",
-              audioRole: "voiceover",
-              muted: false,
-              solo: false,
-              volume: 100,
-            };
-            nextTracks = [...prev.tracks, voiceoverTrack];
-          }
-
-          const newAssets = results.map((r) => r.asset);
-          const newAudioClips: TimelineClip[] = results.map((r) => ({
-            id: crypto.randomUUID(),
-            trackId: voiceoverTrack!.id,
-            assetId: r.asset.id,
-            kind: "audio",
-            name: r.asset.name,
-            startMs: r.startMs,
-            durationMs: r.asset.durationMs,
-            sourceStartMs: 0,
-            sourceDurationMs: r.asset.durationMs,
-            videoProps: null,
-            audioProps: { volume: 100, fadeInMs: 0, fadeOutMs: 0, speed: 1, preservePitch: false },
-            captionProps: null,
-            thumbnails: [],
-            waveformPeaks: r.asset.waveformPeaks,
-          }));
-
-          const durationByCaptionId = new Map(
-            results.map((r) => [r.captionId, r.asset.durationMs])
-          );
-
-          const updatedClips = syncSpeechAndText
-            ? prev.clips.map((c) => {
-                const ttsDur = durationByCaptionId.get(c.id);
-                return ttsDur !== undefined ? { ...c, durationMs: ttsDur } : c;
-              })
-            : prev.clips;
-
-          return {
-            ...prev,
-            tracks: nextTracks,
-            assets: [...prev.assets, ...newAssets],
-            clips: [...updatedClips, ...newAudioClips],
-          };
-        });
-
         if (failedCount > 0) {
           setErrorBanner({
             code: firstError?.code ?? "internalError",
-            message: `Generated ${results.length} caption(s); ${failedCount} failed.`,
+            message: `Generated ${successCount} caption(s); ${failedCount} failed.`,
             details: firstError?.details ?? firstError?.message ?? null,
           });
         } else {
@@ -1032,9 +1114,13 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
         }
       } catch (err) {
         setErrorBanner(normalizeAppError(err));
+      } finally {
+        ttsGeneratingRef.current = false;
+        setTtsGenerating(false);
+        setTtsProgress(null);
       }
     },
-    [commitProject]
+    [updateProjectTransient]
   );
 
   const addAudioTrack = useCallback(
@@ -1499,6 +1585,8 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     addCaptionClip,
     importCaptionFile,
     generateCaptionTts,
+    ttsGenerating,
+    ttsProgress,
     addAudioTrack,
     moveClip,
     trimClip,

@@ -596,6 +596,7 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
                   variant="ghost"
                   size="icon-sm"
                   aria-label="Zoom out"
+                  disabled={project.clips.length === 0 || zoomPxPerSec <= 15}
                   onClick={() => setZoomPxPerSec(zoomPxPerSec - 15)}
                 >
                   <ZoomOutIcon className="size-3.5" />
@@ -607,11 +608,14 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
             <div className="w-24">
               <Slider
                 aria-label="Timeline zoom"
-                min={15}
+                min={project.clips.length === 0 ? 0 : 15}
                 max={240}
                 step={5}
-                value={[zoomPxPerSec]}
-                onValueChange={([v]) => setZoomPxPerSec(v)}
+                disabled={project.clips.length === 0}
+                value={[project.clips.length === 0 ? 0 : zoomPxPerSec]}
+                onValueChange={([v]) => {
+                  if (project.clips.length > 0) setZoomPxPerSec(v);
+                }}
               />
             </div>
 
@@ -621,6 +625,7 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
                   variant="ghost"
                   size="icon-sm"
                   aria-label="Zoom in"
+                  disabled={project.clips.length === 0 || zoomPxPerSec >= 240}
                   onClick={() => setZoomPxPerSec(zoomPxPerSec + 15)}
                 >
                   <ZoomInIcon className="size-3.5" />
@@ -672,11 +677,36 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
             </div>
           </div>
 
-          {/* Tracks */}
-          <div ref={tracksContainerRef} className="relative flex flex-col">
-            {project.tracks.map((track) => {
+          {/* Tracks or Empty Dropzone */}
+          {project.clips.length === 0 ? (
+            <div
+              onDragOver={(e) => e.preventDefault()}
+              onDrop={(e) => {
+                e.preventDefault();
+                const assetId = e.dataTransfer.getData("application/x-cutline-asset");
+                if (!assetId) return;
+                const asset = project.assets.find((a) => a.id === assetId);
+                if (!asset) return;
+                addAssetToTimeline(asset, undefined, 0);
+              }}
+              className="flex min-h-32 items-center justify-center px-6 py-8"
+            >
+              <div
+                style={{ marginLeft: TRACK_HEADER_WIDTH }}
+                className="flex h-12 w-full max-w-3xl items-center justify-center gap-2 rounded-lg border border-border/70 bg-muted/45 text-xs font-medium text-muted-foreground"
+              >
+                <FilmIcon className="size-4 shrink-0" />
+                <span>Drag and drop media here</span>
+              </div>
+            </div>
+          ) : (
+            <div ref={tracksContainerRef} className="relative flex flex-col">
+              {project.tracks
+                .filter((track) => project.clips.some((c) => c.trackId === track.id))
+                .map((track) => {
               const trackClips = project.clips.filter((c) => c.trackId === track.id);
               const isAudio = track.kind === "audio";
+              const canMute = track.kind === "audio" || track.kind === "video";
               const isDropExisting =
                 dragState?.target?.mode === "existing" && dragState.target.trackId === track.id;
               const isInsertAbove =
@@ -749,13 +779,13 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
                         </span>
                       </div>
 
-                      {isAudio && (
+                      {canMute && (
                         <div className="flex items-center gap-0.5">
                           <Tooltip>
                             <TooltipTrigger asChild>
                               <button
                                 type="button"
-                                aria-label={`Mute ${track.name}`}
+                                aria-label={track.muted ? `Unmute ${track.name}` : `Mute ${track.name}`}
                                 aria-pressed={track.muted}
                                 onClick={() => updateTrack(track.id, { muted: !track.muted })}
                                 className={cn(
@@ -768,32 +798,36 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
                                 {track.muted ? (
                                   <VolumeXIcon className="size-3" />
                                 ) : (
-                                  "M"
+                                  <Volume2Icon className="size-3" />
                                 )}
                               </button>
                             </TooltipTrigger>
-                            <TooltipContent>Mute track</TooltipContent>
+                            <TooltipContent>
+                              {track.muted ? "Unmute track" : "Mute track"}
+                            </TooltipContent>
                           </Tooltip>
 
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <button
-                                type="button"
-                                aria-label={`Solo ${track.name}`}
-                                aria-pressed={track.solo}
-                                onClick={() => updateTrack(track.id, { solo: !track.solo })}
-                                className={cn(
-                                  "flex size-5 items-center justify-center rounded text-[10px] font-semibold transition-colors cursor-pointer",
-                                  track.solo
-                                    ? "bg-primary text-primary-foreground"
-                                    : "bg-muted text-muted-foreground hover:text-foreground"
-                                )}
-                              >
-                                S
-                              </button>
-                            </TooltipTrigger>
-                            <TooltipContent>Solo track</TooltipContent>
-                          </Tooltip>
+                          {isAudio && (
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <button
+                                  type="button"
+                                  aria-label={`Solo ${track.name}`}
+                                  aria-pressed={track.solo}
+                                  onClick={() => updateTrack(track.id, { solo: !track.solo })}
+                                  className={cn(
+                                    "flex size-5 items-center justify-center rounded text-[10px] font-semibold transition-colors cursor-pointer",
+                                    track.solo
+                                      ? "bg-primary text-primary-foreground"
+                                      : "bg-muted text-muted-foreground hover:text-foreground"
+                                  )}
+                                >
+                                  S
+                                </button>
+                              </TooltipTrigger>
+                              <TooltipContent>Solo track</TooltipContent>
+                            </Tooltip>
+                          )}
                         </div>
                       )}
                     </div>
@@ -935,7 +969,8 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
                 </div>
               );
             })}
-          </div>
+            </div>
+          )}
 
           {/* Snap guide line */}
           {snapGuideMs !== null && (
@@ -946,16 +981,18 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
           )}
 
           {/* Playhead line & handle */}
-          <div
-            ref={playheadRef}
-            style={{
-              left: TRACK_HEADER_WIDTH,
-              transform: `translate3d(${(getCurrentTimeMs() / 1000) * zoomPxPerSec}px, 0, 0)`,
-            }}
-            className="pointer-events-none absolute top-0 bottom-0 z-[25] w-[1.5px] bg-primary will-change-transform"
-          >
-            <div className="absolute top-0 -left-[5px] size-2.5 rotate-45 rounded-[1px] bg-primary" />
-          </div>
+          {project.clips.length > 0 && (
+            <div
+              ref={playheadRef}
+              style={{
+                left: TRACK_HEADER_WIDTH,
+                transform: `translate3d(${(getCurrentTimeMs() / 1000) * zoomPxPerSec}px, 0, 0)`,
+              }}
+              className="pointer-events-none absolute top-0 bottom-0 z-[25] w-[1.5px] bg-foreground will-change-transform"
+            >
+              <div className="absolute top-0 -left-[3px] h-3 w-[7.5px] rounded-[2px] border-[1.5px] border-foreground bg-card shadow-xs" />
+            </div>
+          )}
         </div>
       </div>
     </section>

@@ -437,6 +437,14 @@ pub struct SynthesizeSpeechRequest {
     pub text: String,
     pub voice: String,
     pub rate: Option<String>,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub target_duration_ms: Option<i64>,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub max_duration_ms: Option<i64>,
+    #[serde(default)]
+    pub fit_to_slot: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

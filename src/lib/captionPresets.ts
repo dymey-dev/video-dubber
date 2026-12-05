@@ -21,7 +21,7 @@ export const CAPTION_STYLE_PRESETS: CaptionStylePreset[] = [
     fillColor: "#FFFFFF",
     strokeColor: null,
     strokeWidth: 2,
-    backgroundColor: "#172033",
+    backgroundColor: null,
     shadowColor: null,
     glow: false,
   },
@@ -212,7 +212,7 @@ export function createDefaultCaptionProps(text = "Caption"): CaptionClipProps {
     fillColor: "#FFFFFF",
     strokeColor: null,
     strokeWidth: 2,
-    backgroundColor: "#172033",
+    backgroundColor: null,
     shadowColor: null,
     backgroundOpacity: 100,
     shadowOpacity: 90,
@@ -227,5 +227,9 @@ export function createDefaultCaptionProps(text = "Caption"): CaptionClipProps {
     rotation: 0,
     presetId: null,
     voiceProfileId: null,
+    isText: false,
+    letterSpacing: 0,
+    lineSpacing: 0,
+    verticalAlignment: "bottom",
   };
 }

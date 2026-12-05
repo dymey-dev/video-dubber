@@ -21,10 +21,19 @@ function EditorWorkspace() {
     dismissError,
     hasPlayableMedia,
     selectedClipId,
+    selectedClipIds,
     togglePlayback,
     undo,
     redo,
+    selectAllClips,
+    splitClipAtPlayhead,
+    copyClip,
+    cutClip,
+    pasteClip,
+    duplicateClip,
+    separateAudioFromClip,
     deleteClip,
+    deleteClips,
   } = useEditor();
 
   const [libraryWidth, setLibraryWidth] = useState(264);
@@ -72,15 +81,101 @@ function EditorWorkspace() {
         return;
       }
 
-      if ((e.key === "Delete" || e.key === "Backspace") && selectedClipId) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
         e.preventDefault();
-        deleteClip(selectedClipId);
+        selectAllClips();
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b" && selectedClipId) {
+        e.preventDefault();
+        splitClipAtPlayhead(selectedClipId);
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && selectedClipId) {
+        e.preventDefault();
+        copyClip(selectedClipId);
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "x" && selectedClipId) {
+        e.preventDefault();
+        cutClip(selectedClipId);
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") {
+        e.preventDefault();
+        pasteClip();
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d" && selectedClipId) {
+        e.preventDefault();
+        duplicateClip(selectedClipId);
+        return;
+      }
+
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.shiftKey &&
+        e.key.toLowerCase() === "s" &&
+        selectedClipId
+      ) {
+        e.preventDefault();
+        void separateAudioFromClip(selectedClipId);
+        return;
+      }
+
+      if (
+        (e.key === "Delete" || e.key === "Backspace") &&
+        (selectedClipIds.length > 0 || selectedClipId)
+      ) {
+        e.preventDefault();
+        if (selectedClipIds.length > 1) {
+          deleteClips(selectedClipIds);
+        } else if (selectedClipId) {
+          deleteClip(selectedClipId);
+        }
+      }
+    };
+
+    const onContextMenu = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTextEntry =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable);
+      if (!isTextEntry) {
+        e.preventDefault();
       }
     };
 
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [hasPlayableMedia, selectedClipId, togglePlayback, undo, redo, deleteClip]);
+    window.addEventListener("contextmenu", onContextMenu);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("contextmenu", onContextMenu);
+    };
+  }, [
+    hasPlayableMedia,
+    selectedClipId,
+    selectedClipIds,
+    togglePlayback,
+    undo,
+    redo,
+    selectAllClips,
+    splitClipAtPlayhead,
+    copyClip,
+    cutClip,
+    pasteClip,
+    duplicateClip,
+    separateAudioFromClip,
+    deleteClip,
+    deleteClips,
+  ]);
 
   const startLibraryResize = (e: React.MouseEvent) => {
     e.preventDefault();

@@ -8,12 +8,14 @@ import React, {
   useState,
 } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { AppError } from "@/bindings/AppError";
 import type { AspectRatio } from "@/bindings/AspectRatio";
 import type { AudioClipProps } from "@/bindings/AudioClipProps";
 import type { AudioTrackRole } from "@/bindings/AudioTrackRole";
 import type { CaptionClipProps } from "@/bindings/CaptionClipProps";
+import type { EffectClipProps } from "@/bindings/EffectClipProps";
 import type { MediaAsset } from "@/bindings/MediaAsset";
 import type { ProjectDocument } from "@/bindings/ProjectDocument";
 import type { TimelineClip } from "@/bindings/TimelineClip";
@@ -35,10 +37,21 @@ export type ClipLayerDropTarget =
   | { mode: "existing"; trackId: string }
   | { mode: "new-above" | "new-below"; anchorTrackId: string };
 
+export type LibraryDragPayload =
+  | { kind: "asset"; asset: MediaAsset }
+  | { kind: "effect"; effectType: "blur"; label: string };
+
+export interface LibraryDragState {
+  payload: LibraryDragPayload;
+  clientX: number;
+  clientY: number;
+}
+
 const TRACK_KIND_ORDER: Record<TrackKind, number> = {
   captions: 0,
-  video: 1,
-  audio: 2,
+  effects: 1,
+  video: 2,
+  audio: 3,
 };
 
 function normalizeTrackOrder(tracks: TimelineTrack[]): TimelineTrack[] {
@@ -50,18 +63,28 @@ function pruneEmptyExtraTracks(
   clips: TimelineClip[]
 ): TimelineTrack[] {
   const usedTrackIds = new Set(clips.map((c) => c.trackId));
-  const countsByKind: Record<TrackKind, number> = { captions: 0, video: 0, audio: 0 };
+  const countsByKind: Record<TrackKind, number> = {
+    captions: 0,
+    effects: 0,
+    video: 0,
+    audio: 0,
+  };
   for (const t of tracks) {
     countsByKind[t.kind] += 1;
   }
 
   const remaining: TimelineTrack[] = [];
-  const droppedByKind: Record<TrackKind, number> = { captions: 0, video: 0, audio: 0 };
+  const droppedByKind: Record<TrackKind, number> = {
+    captions: 0,
+    effects: 0,
+    video: 0,
+    audio: 0,
+  };
 
   for (const t of tracks) {
     const isEmpty = !usedTrackIds.has(t.id);
     const availableOfKind = countsByKind[t.kind] - droppedByKind[t.kind];
-    if (isEmpty && availableOfKind > 1) {
+    if (isEmpty && (t.kind === "effects" || availableOfKind > 1)) {
       droppedByKind[t.kind] += 1;
       continue;
     }
@@ -296,6 +319,74 @@ function saveVoiceProfiles(profiles: VoiceProfile[]): void {
   }
 }
 
+export interface PronunciationEntry {
+  id: string;
+  word: string;
+  phonetic: string;
+  matchCase?: boolean;
+}
+
+const PRONUNCIATION_STORAGE_KEY = "cutline.pronunciationDict.v1";
+
+function loadPronunciationDict(): PronunciationEntry[] {
+  try {
+    const raw = localStorage.getItem(PRONUNCIATION_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is PronunciationEntry =>
+        typeof item === "object" &&
+        item !== null &&
+        typeof (item as PronunciationEntry).id === "string" &&
+        typeof (item as PronunciationEntry).word === "string" &&
+        typeof (item as PronunciationEntry).phonetic === "string"
+    );
+  } catch {
+    return [];
+  }
+}
+
+function savePronunciationDict(entries: PronunciationEntry[]): void {
+  try {
+    localStorage.setItem(PRONUNCIATION_STORAGE_KEY, JSON.stringify(entries));
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function applyPronunciationDictionary(
+  text: string,
+  entries: PronunciationEntry[]
+): string {
+  let result = text
+    .replace(/\[(male|female)\]/gi, "")
+    .replace(/[\u200B-\u200D\uFEFF]/g, " ");
+
+  const active = entries
+    .filter((e) => e.word.trim().length > 0 && e.phonetic.trim().length > 0)
+    .sort((a, b) => b.word.trim().length - a.word.trim().length);
+
+  for (const entry of active) {
+    const term = entry.word.trim();
+    const phonetic = entry.phonetic.trim();
+    const escaped = escapeRegExp(term);
+    const hasAscii = /[A-Za-z0-9]/.test(term);
+    const pattern = hasAscii
+      ? `(?<![A-Za-z0-9])${escaped}(?![A-Za-z0-9])`
+      : escaped;
+    const flags = entry.matchCase ? "g" : "gi";
+    const regex = new RegExp(pattern, flags);
+    result = result.replace(regex, ` ${phonetic} `);
+  }
+
+  return result.replace(/\s+/g, " ").trim();
+}
+
 interface EditorContextValue {
   project: ProjectDocument;
   projectFilePath: string | null;
@@ -303,6 +394,7 @@ interface EditorContextValue {
   subscribeCurrentTime: (listener: (ms: number) => void) => () => void;
   isPlaying: boolean;
   selectedClipId: string | null;
+  selectedClipIds: string[];
   selectedClip: TimelineClip | null;
   activeTool: ToolTab;
   zoomPxPerSec: number;
@@ -327,11 +419,17 @@ interface EditorContextValue {
   removeVoiceProfile: (profileId: string) => void;
   resetVoiceProfiles: () => void;
   applyVoiceProfileToAllCaptions: (profileId: string) => void;
+  pronunciationDict: PronunciationEntry[];
+  addPronunciationEntry: (word: string, phonetic: string, matchCase?: boolean) => void;
+  removePronunciationEntry: (entryId: string) => void;
   setActiveTool: (tool: ToolTab) => void;
   setCurrentTimeMs: (ms: number) => void;
   setIsPlaying: (playing: boolean) => void;
   togglePlayback: () => void;
   selectClip: (clipId: string | null) => void;
+  selectClips: (clipIds: string[]) => void;
+  toggleClipSelection: (clipId: string) => void;
+  selectAllClips: () => void;
   setZoomPxPerSec: (px: number) => void;
   setSnapEnabled: (enabled: boolean) => void;
   dismissError: () => void;
@@ -343,7 +441,15 @@ interface EditorContextValue {
   saveProject: (saveAs?: boolean) => Promise<void>;
   importMediaFiles: (paths?: string[]) => Promise<void>;
   addAssetToTimeline: (asset: MediaAsset, targetTrackId?: string, startMs?: number) => void;
-  addCaptionClip: (text?: string, startMs?: number, durationMs?: number) => void;
+  addCaptionClip: (
+    text?: string,
+    startMs?: number,
+    durationMs?: number,
+    captionPatch?: Partial<CaptionClipProps>
+  ) => void;
+  addEffectClip: (effectType?: string, blur?: number, startMs?: number, durationMs?: number) => void;
+  libraryDrag: LibraryDragState | null;
+  startLibraryDrag: (payload: LibraryDragPayload, startX: number, startY: number) => void;
   importCaptionFile: () => Promise<void>;
   generateCaptionTts: (
     clipIds: string[],
@@ -365,12 +471,24 @@ interface EditorContextValue {
   trimClip: (clipId: string, edge: "left" | "right", newBoundaryMs: number) => void;
   splitClipAtPlayhead: (clipId: string) => void;
   deleteClip: (clipId: string) => void;
+  deleteClips: (clipIds: string[]) => void;
+  hasClipboardClip: boolean;
+  copyClip: (clipId: string) => void;
+  cutClip: (clipId: string) => void;
+  pasteClip: (targetStartMs?: number) => void;
+  duplicateClip: (clipId: string) => void;
+  replaceClipMedia: (clipId: string) => Promise<void>;
+  separateAudioFromClip: (clipId: string) => Promise<void>;
+  reverseVideoClip: (clipId: string) => Promise<void>;
+  reversingClipId: string | null;
+  reverseProgress: { clipId: string; percent: number } | null;
   updateClipProps: (
     clipId: string,
     patch: {
       videoProps?: Partial<VideoClipProps>;
       audioProps?: Partial<AudioClipProps>;
       captionProps?: Partial<CaptionClipProps>;
+      effectProps?: Partial<EffectClipProps>;
     },
     commitHistory?: boolean
   ) => void;
@@ -382,7 +500,13 @@ interface EditorContextValue {
   redo: () => void;
 }
 
-const EditorContext = createContext<EditorContextValue | null>(null);
+const GLOBAL_EDITOR_CONTEXT_KEY = "__cutline_editor_context__";
+const EditorContext: React.Context<EditorContextValue | null> =
+  ((globalThis as Record<string, unknown>)[GLOBAL_EDITOR_CONTEXT_KEY] as
+    | React.Context<EditorContextValue | null>
+    | undefined) ??
+  (((globalThis as Record<string, unknown>)[GLOBAL_EDITOR_CONTEXT_KEY] =
+    createContext<EditorContextValue | null>(null)) as React.Context<EditorContextValue | null>);
 
 const MAX_HISTORY = 50;
 
@@ -393,20 +517,86 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
   const [projectFilePath, setProjectFilePath] = useState<string | null>(null);
 
   const [isPlaying, setIsPlayingState] = useState<boolean>(false);
-  const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
+  const [selectedClipId, setSelectedClipIdState] = useState<string | null>(null);
+  const [selectedClipIds, setSelectedClipIds] = useState<string[]>([]);
+  const setSelectedClipId = useCallback(
+    (updater: string | null | ((curr: string | null) => string | null)) => {
+      setSelectedClipIdState((prev) => {
+        const next = typeof updater === "function" ? updater(prev) : updater;
+        setSelectedClipIds(next ? [next] : []);
+        return next;
+      });
+    },
+    []
+  );
+  const selectClips = useCallback((clipIds: string[]) => {
+    const unique = Array.from(new Set(clipIds));
+    setSelectedClipIds(unique);
+    setSelectedClipIdState(unique[unique.length - 1] ?? null);
+  }, []);
+  const toggleClipSelection = useCallback((clipId: string) => {
+    setSelectedClipIds((prev) => {
+      const exists = prev.includes(clipId);
+      const next = exists ? prev.filter((id) => id !== clipId) : [...prev, clipId];
+      setSelectedClipIdState((curr) =>
+        exists ? (curr === clipId ? (next[next.length - 1] ?? null) : curr) : clipId
+      );
+      return next;
+    });
+  }, []);
+  const selectAllClips = useCallback(() => {
+    const allIds = projectRef.current.clips.map((c) => c.id);
+    setSelectedClipIds(allIds);
+    setSelectedClipIdState(allIds[allIds.length - 1] ?? null);
+  }, []);
+  const [clipboardClip, setClipboardClip] = useState<TimelineClip | null>(null);
   const [activeTool, setActiveTool] = useState<ToolTab>("media");
   const [zoomPxPerSec, setZoomPxPerSecState] = useState<number>(60);
   const [snapEnabled, setSnapEnabled] = useState<boolean>(true);
   const [isImporting, setIsImporting] = useState<boolean>(false);
+  const [reversingClipId, setReversingClipId] = useState<string | null>(null);
+  const [reverseProgress, setReverseProgress] = useState<{
+    clipId: string;
+    percent: number;
+  } | null>(null);
+  const reversedPairCacheRef = useRef<
+    Map<
+      string,
+      {
+        original: {
+          assetId: string;
+          sourceStartMs: number;
+          sourceDurationMs: number;
+          durationMs: number;
+          thumbnails: string[];
+        };
+        reversed?: {
+          assetId: string;
+          sourceStartMs: number;
+          sourceDurationMs: number;
+          durationMs: number;
+          thumbnails: string[];
+        };
+      }
+    >
+  >(new Map());
   const [ttsGenerating, setTtsGenerating] = useState<boolean>(false);
   const [ttsProgress, setTtsProgress] = useState<{ completed: number; total: number } | null>(null);
   const [errorBanner, setErrorBanner] = useState<AppError | null>(null);
   const [voiceProfiles, setVoiceProfiles] = useState<VoiceProfile[]>(() => loadVoiceProfiles());
+  const [pronunciationDict, setPronunciationDict] = useState<PronunciationEntry[]>(() =>
+    loadPronunciationDict()
+  );
+  const [libraryDrag, setLibraryDrag] = useState<LibraryDragState | null>(null);
 
   const ttsGeneratingRef = useRef(false);
+  const videoThumbStripCacheRef = useRef<Map<string, string[]>>(new Map());
 
   const voiceProfilesRef = useRef(voiceProfiles);
   voiceProfilesRef.current = voiceProfiles;
+
+  const pronunciationDictRef = useRef(pronunciationDict);
+  pronunciationDictRef.current = pronunciationDict;
 
   const projectRef = useRef(project);
   projectRef.current = project;
@@ -696,6 +886,32 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
           ...prev,
           assets: [...prev.assets, ...res.assets],
         }));
+
+        if (isTauriRuntime()) {
+          for (const importedAsset of res.assets) {
+            if (importedAsset.kind !== "video") continue;
+            const frameCount = clamp(Math.ceil(importedAsset.durationMs / 2500), 3, 16);
+            commands
+              .generateTimelineThumbnails({
+                path: importedAsset.path,
+                count: frameCount,
+                width: 140,
+              })
+              .then((thumbRes) => {
+                if (thumbRes.thumbnails.length === 0) return;
+                videoThumbStripCacheRef.current.set(importedAsset.id, thumbRes.thumbnails);
+                setProject((prev) => ({
+                  ...prev,
+                  clips: prev.clips.map((c) =>
+                    c.assetId === importedAsset.id && c.thumbnails.length <= 1
+                      ? { ...c, thumbnails: thumbRes.thumbnails }
+                      : c
+                  ),
+                }));
+              })
+              .catch(() => {});
+          }
+        }
         setErrorBanner(null);
       } catch (err) {
         setErrorBanner(normalizeAppError(err));
@@ -722,6 +938,17 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
           ? Math.max(0, Math.round(startMs))
           : existingTrackClips.reduce((end, c) => Math.max(end, c.startMs + c.durationMs), 0);
 
+      const cachedStrip =
+        asset.kind === "video" ? videoThumbStripCacheRef.current.get(asset.id) : undefined;
+      const initialThumbnails =
+        cachedStrip && cachedStrip.length > 0
+          ? cachedStrip
+          : asset.thumbnailDataUrl
+            ? [asset.thumbnailDataUrl]
+            : asset.kind === "image"
+              ? [isTauriRuntime() ? convertFileSrc(asset.path) : asset.path]
+              : [];
+
       const newClipId = crypto.randomUUID();
       const newClip: TimelineClip = {
         id: newClipId,
@@ -735,19 +962,43 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
         sourceDurationMs: asset.durationMs,
         videoProps:
           targetKind === "video"
-            ? { positionX: 0, positionY: 0, scale: 100, rotation: 0, opacity: 100 }
+            ? {
+                positionX: 0,
+                positionY: 0,
+                scale: 100,
+                rotation: 0,
+                opacity: 100,
+                maskType: "none",
+                maskFeather: 0,
+                maskSize: 100,
+                maskPositionX: 0,
+                maskPositionY: 0,
+                maskRotation: 0,
+                maskInvert: false,
+                brightness: 0,
+                contrast: 0,
+                saturation: 0,
+                temperature: 0,
+                blendMode: "normal",
+                stabilize: false,
+                reduceNoise: false,
+                removeFlicker: false,
+                flipHorizontal: false,
+                reversed: false,
+                cropX: 0,
+                cropY: 0,
+                cropW: 100,
+                cropH: 100,
+                blur: 0,
+              }
             : null,
         audioProps:
           targetKind === "audio"
             ? { volume: 100, fadeInMs: 0, fadeOutMs: 0, speed: 1, preservePitch: false }
             : null,
         captionProps: null,
-        thumbnails:
-          asset.thumbnailDataUrl
-            ? [asset.thumbnailDataUrl]
-            : asset.kind === "image"
-              ? [isTauriRuntime() ? convertFileSrc(asset.path) : asset.path]
-              : [],
+        effectProps: null,
+        thumbnails: initialThumbnails,
         waveformPeaks: asset.waveformPeaks,
       };
 
@@ -764,8 +1015,8 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
       });
       setSelectedClipId(newClipId);
 
-      // Generate real multi-frame thumbnail strip in the background for video clips
-      if (asset.kind === "video" && isTauriRuntime()) {
+      // Generate real multi-frame thumbnail strip in the background for video clips if not cached
+      if (asset.kind === "video" && isTauriRuntime() && !cachedStrip) {
         const frameCount = clamp(Math.ceil(asset.durationMs / 2500), 3, 16);
         commands
           .generateTimelineThumbnails({
@@ -775,6 +1026,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
           })
           .then((res) => {
             if (res.thumbnails.length === 0) return;
+            videoThumbStripCacheRef.current.set(asset.id, res.thumbnails);
             setProject((prev) => ({
               ...prev,
               clips: prev.clips.map((c) =>
@@ -791,33 +1043,138 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
   );
 
   const addCaptionClip = useCallback(
-    (text = "New caption", startMs?: number, durationMs = 3000) => {
-      const track = projectRef.current.tracks.find((t) => t.kind === "captions");
-      if (!track) return;
-
+    (
+      text = "New caption",
+      startMs?: number,
+      durationMs = 3000,
+      captionPatch?: Partial<CaptionClipProps>
+    ) => {
       const clipStart = startMs !== undefined ? Math.max(0, Math.round(startMs)) : currentTimeRef.current;
+      const clipDuration = Math.max(300, Math.round(durationMs));
       const newClipId = crypto.randomUUID();
-      const clip: TimelineClip = {
-        id: newClipId,
-        trackId: track.id,
-        assetId: null,
-        kind: "captions",
-        name: text.trim() || "Caption",
-        startMs: clipStart,
-        durationMs: Math.max(300, Math.round(durationMs)),
-        sourceStartMs: 0,
-        sourceDurationMs: Math.max(300, Math.round(durationMs)),
-        videoProps: null,
-        audioProps: null,
-        captionProps: createDefaultCaptionProps(text.trim() || "Caption"),
-        thumbnails: [],
-        waveformPeaks: [],
-      };
 
-      commitProject((prev) => ({
-        ...prev,
-        clips: [...prev.clips, clip],
-      }));
+      commitProject((prev) => {
+        const baseTrack = prev.tracks.find((t) => t.kind === "captions");
+        if (!baseTrack) return prev;
+
+        const clipEnd = clipStart + clipDuration;
+        const overlapsBase = prev.clips.some(
+          (c) =>
+            c.trackId === baseTrack.id &&
+            clipStart < c.startMs + c.durationMs &&
+            clipEnd > c.startMs
+        );
+        let nextTracks = prev.tracks;
+        let destTrackId = baseTrack.id;
+
+        if (overlapsBase) {
+          const anchorIdx = prev.tracks.findIndex((t) => t.id === baseTrack.id);
+          if (anchorIdx !== -1) {
+            const sameKindCount = prev.tracks.filter((t) => t.kind === "captions").length;
+            const newTrack: TimelineTrack = {
+              id: `track-captions-${crypto.randomUUID().slice(0, 8)}`,
+              name: `Captions ${sameKindCount + 1}`,
+              kind: "captions",
+              audioRole: null,
+              muted: false,
+              solo: false,
+              volume: 100,
+            };
+            nextTracks = [
+              ...prev.tracks.slice(0, anchorIdx),
+              newTrack,
+              ...prev.tracks.slice(anchorIdx),
+            ];
+            destTrackId = newTrack.id;
+          }
+        }
+
+        const clip: TimelineClip = {
+          id: newClipId,
+          trackId: destTrackId,
+          assetId: null,
+          kind: "captions",
+          name: text.trim() || "Caption",
+          startMs: clipStart,
+          durationMs: clipDuration,
+          sourceStartMs: 0,
+          sourceDurationMs: clipDuration,
+          videoProps: null,
+          audioProps: null,
+          captionProps: {
+            ...createDefaultCaptionProps(text.trim() || "Caption"),
+            ...captionPatch,
+          },
+          effectProps: null,
+          thumbnails: [],
+          waveformPeaks: [],
+        };
+
+        return {
+          ...prev,
+          tracks: nextTracks,
+          clips: [...prev.clips, clip],
+        };
+      });
+      setSelectedClipId(newClipId);
+    },
+    [commitProject]
+  );
+
+  const addEffectClip = useCallback(
+    (effectType = "blur", blur = 50, startMs?: number, durationMs = 3000) => {
+      const clipStart =
+        startMs !== undefined ? Math.max(0, Math.round(startMs)) : currentTimeRef.current;
+      const newClipId = crypto.randomUUID();
+
+      commitProject((prev) => {
+        let effectTrack = prev.tracks.find((t) => t.kind === "effects");
+        let nextTracks = prev.tracks;
+        if (!effectTrack) {
+          effectTrack = {
+            id: `track-effects-${crypto.randomUUID().slice(0, 8)}`,
+            name: "Effects",
+            kind: "effects",
+            audioRole: null,
+            muted: false,
+            solo: false,
+            volume: 100,
+          };
+          nextTracks = normalizeTrackOrder([...prev.tracks, effectTrack]);
+        }
+
+        const clip: TimelineClip = {
+          id: newClipId,
+          trackId: effectTrack.id,
+          assetId: null,
+          kind: "effects",
+          name: effectType === "blur" ? "Blur" : effectType,
+          startMs: clipStart,
+          durationMs: Math.max(300, Math.round(durationMs)),
+          sourceStartMs: 0,
+          sourceDurationMs: Math.max(300, Math.round(durationMs)),
+          videoProps: null,
+          audioProps: null,
+          captionProps: null,
+          effectProps: {
+            effectType,
+            blur: clamp(Math.round(blur), 0, 100),
+          },
+          thumbnails: [],
+          waveformPeaks: [],
+        };
+
+        const nextClips = resolveSameTrackNonOverlap(
+          [...prev.clips, clip],
+          newClipId,
+          nextTracks
+        );
+        return {
+          ...prev,
+          tracks: nextTracks,
+          clips: nextClips,
+        };
+      });
       setSelectedClipId(newClipId);
     },
     [commitProject]
@@ -947,11 +1304,10 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
 
         const synthesizeAndPlace = async (cap: TimelineClip): Promise<boolean> => {
           const rawText = (cap.captionProps?.text || cap.name).trim();
-          const spokenText = rawText
-            .replace(/\[(male|female)\]/gi, "")
-            .replace(/[\u200B-\u200D\uFEFF]/g, " ")
-            .replace(/\s+/g, " ")
-            .trim();
+          const spokenText = applyPronunciationDictionary(
+            rawText,
+            pronunciationDictRef.current
+          );
 
           if (!spokenText || !/[\p{L}\p{N}]/u.test(spokenText)) {
             return true;
@@ -1362,7 +1718,555 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
           clips: nextClips,
         };
       });
-      setSelectedClipId((curr) => (curr === clipId ? null : curr));
+      setSelectedClipIds((prev) => {
+        const next = prev.filter((id) => id !== clipId);
+        setSelectedClipIdState((curr) => (curr === clipId ? (next[next.length - 1] ?? null) : curr));
+        return next;
+      });
+    },
+    [commitProject]
+  );
+
+  const deleteClips = useCallback(
+    (clipIds: string[]) => {
+      if (clipIds.length === 0) return;
+      const toDelete = new Set(clipIds);
+      commitProject((prev) => {
+        const filtered = prev.clips.filter((c) => !toDelete.has(c.id));
+        const finalTracks = pruneEmptyExtraTracks(prev.tracks, filtered);
+        const nextClips = compactMagneticVideoTrack(filtered, finalTracks);
+        return {
+          ...prev,
+          tracks: finalTracks,
+          clips: nextClips,
+        };
+      });
+      setSelectedClipIds((prev) => {
+        const next = prev.filter((id) => !toDelete.has(id));
+        setSelectedClipIdState((curr) =>
+          curr && toDelete.has(curr) ? (next[next.length - 1] ?? null) : curr
+        );
+        return next;
+      });
+    },
+    [commitProject]
+  );
+
+  const copyClip = useCallback((clipId: string) => {
+    const target = projectRef.current.clips.find((c) => c.id === clipId);
+    if (!target) return;
+    setClipboardClip(structuredClone(target));
+  }, []);
+
+  const cutClip = useCallback(
+    (clipId: string) => {
+      copyClip(clipId);
+      deleteClip(clipId);
+    },
+    [copyClip, deleteClip]
+  );
+
+  const pasteClip = useCallback(
+    (targetStartMs?: number) => {
+      if (!clipboardClip) return;
+      const startMs = Math.max(0, Math.round(targetStartMs ?? currentTimeRef.current));
+      const newId = crypto.randomUUID();
+      commitProject((prev) => {
+        const track =
+          prev.tracks.find((t) => t.id === clipboardClip.trackId) ??
+          prev.tracks.find((t) => t.kind === clipboardClip.kind);
+        if (!track) return prev;
+        const pasted: TimelineClip = {
+          ...structuredClone(clipboardClip),
+          id: newId,
+          trackId: track.id,
+          startMs,
+        };
+        const nextClips = compactMagneticVideoTrack([...prev.clips, pasted], prev.tracks);
+        return { ...prev, clips: nextClips };
+      });
+      setSelectedClipId(newId);
+    },
+    [clipboardClip, commitProject]
+  );
+
+  const duplicateClip = useCallback(
+    (clipId: string) => {
+      const target = projectRef.current.clips.find((c) => c.id === clipId);
+      if (!target) return;
+      const newId = crypto.randomUUID();
+      const playheadMs = Math.max(0, Math.round(currentTimeRef.current));
+      commitProject((prev) => {
+        if (target.kind === "video") {
+          const anchorIdx = prev.tracks.findIndex(
+            (t) => t.id === target.trackId && t.kind === "video"
+          );
+          let nextTracks = prev.tracks;
+          let destTrackId = target.trackId;
+          if (anchorIdx !== -1) {
+            const sameKindCount = prev.tracks.filter((t) => t.kind === "video").length;
+            const newTrack: TimelineTrack = {
+              id: `track-video-${crypto.randomUUID().slice(0, 8)}`,
+              name: `Video ${sameKindCount + 1}`,
+              kind: "video",
+              audioRole: null,
+              muted: false,
+              solo: false,
+              volume: 100,
+            };
+            nextTracks = [
+              ...prev.tracks.slice(0, anchorIdx),
+              newTrack,
+              ...prev.tracks.slice(anchorIdx),
+            ];
+            destTrackId = newTrack.id;
+          }
+          const dup: TimelineClip = {
+            ...structuredClone(target),
+            id: newId,
+            trackId: destTrackId,
+            startMs: playheadMs,
+          };
+          return { ...prev, tracks: nextTracks, clips: [...prev.clips, dup] };
+        }
+
+        if (target.kind === "audio") {
+          const anchorIdx = prev.tracks.findIndex(
+            (t) => t.id === target.trackId && t.kind === "audio"
+          );
+          let nextTracks = prev.tracks;
+          let destTrackId = target.trackId;
+          if (anchorIdx !== -1) {
+            const anchor = prev.tracks[anchorIdx];
+            const sameKindCount = prev.tracks.filter((t) => t.kind === "audio").length;
+            const newTrack: TimelineTrack = {
+              id: `track-audio-${crypto.randomUUID().slice(0, 8)}`,
+              name: `Audio ${sameKindCount + 1}`,
+              kind: "audio",
+              audioRole: anchor.audioRole,
+              muted: false,
+              solo: false,
+              volume: 100,
+            };
+            nextTracks = [
+              ...prev.tracks.slice(0, anchorIdx + 1),
+              newTrack,
+              ...prev.tracks.slice(anchorIdx + 1),
+            ];
+            destTrackId = newTrack.id;
+          }
+          const dup: TimelineClip = {
+            ...structuredClone(target),
+            id: newId,
+            trackId: destTrackId,
+            startMs: playheadMs,
+          };
+          return { ...prev, tracks: nextTracks, clips: [...prev.clips, dup] };
+        }
+
+        if (target.kind === "captions") {
+          const newStartMs = playheadMs;
+          const newEndMs = newStartMs + target.durationMs;
+          const overlapsSameTrack = prev.clips.some(
+            (c) =>
+              c.trackId === target.trackId &&
+              newStartMs < c.startMs + c.durationMs &&
+              newEndMs > c.startMs
+          );
+          let nextTracks = prev.tracks;
+          let destTrackId = target.trackId;
+          if (overlapsSameTrack) {
+            const anchorIdx = prev.tracks.findIndex(
+              (t) => t.id === target.trackId && t.kind === "captions"
+            );
+            if (anchorIdx !== -1) {
+              const sameKindCount = prev.tracks.filter((t) => t.kind === "captions").length;
+              const newTrack: TimelineTrack = {
+                id: `track-captions-${crypto.randomUUID().slice(0, 8)}`,
+                name: `Captions ${sameKindCount + 1}`,
+                kind: "captions",
+                audioRole: null,
+                muted: false,
+                solo: false,
+                volume: 100,
+              };
+              nextTracks = [
+                ...prev.tracks.slice(0, anchorIdx),
+                newTrack,
+                ...prev.tracks.slice(anchorIdx),
+              ];
+              destTrackId = newTrack.id;
+            }
+          }
+          const dup: TimelineClip = {
+            ...structuredClone(target),
+            id: newId,
+            trackId: destTrackId,
+            startMs: newStartMs,
+          };
+          return { ...prev, tracks: nextTracks, clips: [...prev.clips, dup] };
+        }
+
+        if (target.kind === "effects") {
+          const dup: TimelineClip = {
+            ...structuredClone(target),
+            id: newId,
+            startMs: playheadMs,
+          };
+          const nextClips = resolveSameTrackNonOverlap(
+            [...prev.clips, dup],
+            newId,
+            prev.tracks
+          );
+          return { ...prev, clips: nextClips };
+        }
+
+        const dup: TimelineClip = {
+          ...structuredClone(target),
+          id: newId,
+          startMs: target.startMs + target.durationMs,
+        };
+        const nextClips = compactMagneticVideoTrack([...prev.clips, dup], prev.tracks);
+        return { ...prev, clips: nextClips };
+      });
+      setSelectedClipId(newId);
+    },
+    [commitProject]
+  );
+
+  const replaceClipMedia = useCallback(
+    async (clipId: string) => {
+      try {
+        if (!isTauriRuntime()) {
+          setErrorBanner({
+            code: "validationError",
+            message: "Replacing media requires the desktop app runtime.",
+            details: null,
+          });
+          return;
+        }
+        const target = projectRef.current.clips.find((c) => c.id === clipId);
+        if (!target || target.kind !== "video") return;
+
+        const selected = await openDialog({
+          multiple: false,
+          filters: [
+            {
+              name: "Video & Image Files",
+              extensions: ["mp4", "mov", "mkv", "webm", "avi", "m4v", "png", "jpg", "jpeg", "webp", "gif", "bmp"],
+            },
+          ],
+        });
+        if (!selected || typeof selected !== "string") return;
+
+        setIsImporting(true);
+        const res = await commands.importMedia({ paths: [selected] });
+        const asset = res.assets[0];
+        if (!asset) return;
+
+        const initialThumbs = asset.thumbnailDataUrl
+          ? [asset.thumbnailDataUrl]
+          : asset.kind === "image"
+            ? [convertFileSrc(asset.path)]
+            : [];
+
+        commitProject((prev) => {
+          const updatedClips = prev.clips.map((c) =>
+            c.id === clipId
+              ? {
+                  ...c,
+                  assetId: asset.id,
+                  name: asset.name,
+                  durationMs: asset.durationMs,
+                  sourceStartMs: 0,
+                  sourceDurationMs: asset.durationMs,
+                  thumbnails: initialThumbs,
+                  waveformPeaks: asset.waveformPeaks,
+                }
+              : c
+          );
+          return {
+            ...prev,
+            assets: [...prev.assets, asset],
+            clips: compactMagneticVideoTrack(updatedClips, prev.tracks),
+          };
+        });
+
+        if (asset.kind === "video") {
+          const frameCount = clamp(Math.ceil(asset.durationMs / 2500), 3, 16);
+          commands
+            .generateTimelineThumbnails({ path: asset.path, count: frameCount, width: 140 })
+            .then((thumbRes) => {
+              if (thumbRes.thumbnails.length === 0) return;
+              setProject((prev) => ({
+                ...prev,
+                clips: prev.clips.map((c) =>
+                  c.id === clipId ? { ...c, thumbnails: thumbRes.thumbnails } : c
+                ),
+              }));
+            })
+            .catch(() => {});
+        }
+        setErrorBanner(null);
+      } catch (err) {
+        setErrorBanner(normalizeAppError(err));
+      } finally {
+        setIsImporting(false);
+      }
+    },
+    [commitProject]
+  );
+
+  const separateAudioFromClip = useCallback(
+    async (clipId: string) => {
+      try {
+        const target = projectRef.current.clips.find((c) => c.id === clipId);
+        if (!target || target.kind !== "video" || !target.assetId) return;
+        const origAsset = projectRef.current.assets.find((a) => a.id === target.assetId);
+        if (!origAsset || origAsset.kind !== "video" || !origAsset.hasAudio) return;
+
+        let waveformPeaks = origAsset.waveformPeaks;
+        if (waveformPeaks.length === 0 && isTauriRuntime()) {
+          try {
+            const wf = await commands.getAudioWaveform({ path: origAsset.path, bins: 360 });
+            waveformPeaks = wf.peaks;
+          } catch {
+            // Keep empty peaks if extraction fails
+          }
+        }
+
+        const mutedVideoAssetId = crypto.randomUUID();
+        const audioAssetId = crypto.randomUUID();
+        const audioClipId = crypto.randomUUID();
+
+        const mutedVideoAsset: MediaAsset = {
+          ...origAsset,
+          id: mutedVideoAssetId,
+          hasAudio: false,
+        };
+        const separatedAudioAsset: MediaAsset = {
+          ...origAsset,
+          id: audioAssetId,
+          name: `${origAsset.name} (Audio)`,
+          kind: "audio",
+          hasAudio: true,
+          waveformPeaks,
+        };
+
+        commitProject((prev) => {
+          let audioTrack = prev.tracks.find((t) => t.kind === "audio");
+          let nextTracks = prev.tracks;
+          if (!audioTrack) {
+            audioTrack = {
+              id: `track-audio-${crypto.randomUUID().slice(0, 8)}`,
+              name: "Audio",
+              kind: "audio",
+              audioRole: "primary",
+              muted: false,
+              solo: false,
+              volume: 100,
+            };
+            nextTracks = [...prev.tracks, audioTrack];
+          }
+
+          const newAudioClip: TimelineClip = {
+            id: audioClipId,
+            trackId: audioTrack.id,
+            assetId: audioAssetId,
+            kind: "audio",
+            name: separatedAudioAsset.name,
+            startMs: target.startMs,
+            durationMs: target.durationMs,
+            sourceStartMs: target.sourceStartMs,
+            sourceDurationMs: target.sourceDurationMs,
+            videoProps: null,
+            audioProps: { volume: 100, fadeInMs: 0, fadeOutMs: 0, speed: 1, preservePitch: false },
+            captionProps: null,
+            thumbnails: [],
+            waveformPeaks,
+          };
+
+          return {
+            ...prev,
+            tracks: nextTracks,
+            assets: [...prev.assets, mutedVideoAsset, separatedAudioAsset],
+            clips: [
+              ...prev.clips.map((c) =>
+                c.id === clipId ? { ...c, assetId: mutedVideoAssetId } : c
+              ),
+              newAudioClip,
+            ],
+          };
+        });
+        setSelectedClipId(audioClipId);
+        setErrorBanner(null);
+      } catch (err) {
+        setErrorBanner(normalizeAppError(err));
+      }
+    },
+    [commitProject]
+  );
+
+  const reverseVideoClip = useCallback(
+    async (clipId: string) => {
+      let unlisten: (() => void) | null = null;
+      try {
+        if (!isTauriRuntime()) {
+          setErrorBanner({
+            code: "validationError",
+            message: "Reversing video requires the desktop app runtime.",
+            details: null,
+          });
+          return;
+        }
+        const target = projectRef.current.clips.find((c) => c.id === clipId);
+        if (!target || target.kind !== "video" || !target.assetId) return;
+        const asset = projectRef.current.assets.find((a) => a.id === target.assetId);
+        if (!asset || asset.kind !== "video") return;
+
+        const isCurrentlyReversed = Boolean(target.videoProps?.reversed);
+        const cached = reversedPairCacheRef.current.get(clipId);
+
+        // Instant revert back to original when clicking Reverse a second time
+        if (isCurrentlyReversed && cached?.original) {
+          const orig = cached.original;
+          commitProject((prev) => ({
+            ...prev,
+            clips: prev.clips.map((c) =>
+              c.id === clipId
+                ? {
+                    ...c,
+                    assetId: orig.assetId,
+                    sourceStartMs: orig.sourceStartMs,
+                    sourceDurationMs: orig.sourceDurationMs,
+                    durationMs: orig.durationMs,
+                    thumbnails: orig.thumbnails,
+                    videoProps: c.videoProps ? { ...c.videoProps, reversed: false } : c.videoProps,
+                  }
+                : c
+            ),
+          }));
+          setErrorBanner(null);
+          return;
+        }
+
+        // Instant re-apply if this exact clip range was already reversed earlier
+        if (
+          !isCurrentlyReversed &&
+          cached?.reversed &&
+          cached.original.assetId === target.assetId &&
+          cached.original.sourceStartMs === target.sourceStartMs &&
+          cached.original.durationMs === target.durationMs
+        ) {
+          const rev = cached.reversed;
+          commitProject((prev) => ({
+            ...prev,
+            clips: prev.clips.map((c) =>
+              c.id === clipId
+                ? {
+                    ...c,
+                    assetId: rev.assetId,
+                    sourceStartMs: rev.sourceStartMs,
+                    sourceDurationMs: rev.sourceDurationMs,
+                    durationMs: rev.durationMs,
+                    thumbnails: rev.thumbnails,
+                    videoProps: c.videoProps ? { ...c.videoProps, reversed: true } : c.videoProps,
+                  }
+                : c
+            ),
+          }));
+          setErrorBanner(null);
+          return;
+        }
+
+        const originalSnapshot = {
+          assetId: target.assetId,
+          sourceStartMs: target.sourceStartMs,
+          sourceDurationMs: target.sourceDurationMs,
+          durationMs: target.durationMs,
+          thumbnails: target.thumbnails,
+        };
+
+        setReversingClipId(clipId);
+        setReverseProgress({ clipId, percent: 0 });
+        unlisten = await listen<{ clipId: string; percent: number }>("reverse-progress", (e) => {
+          if (e.payload.clipId === clipId) {
+            setReverseProgress({ clipId, percent: e.payload.percent });
+          }
+        });
+
+        const reversedAsset = await commands.reverseVideoClip(
+          clipId,
+          asset.path,
+          target.sourceStartMs,
+          target.durationMs
+        );
+        const initialThumbs = reversedAsset.thumbnailDataUrl
+          ? [reversedAsset.thumbnailDataUrl]
+          : [];
+
+        const reversedSnapshot = {
+          assetId: reversedAsset.id,
+          sourceStartMs: 0,
+          sourceDurationMs: reversedAsset.durationMs,
+          durationMs: reversedAsset.durationMs,
+          thumbnails: initialThumbs,
+        };
+
+        reversedPairCacheRef.current.set(clipId, {
+          original: originalSnapshot,
+          reversed: reversedSnapshot,
+        });
+
+        commitProject((prev) => ({
+          ...prev,
+          assets: [...prev.assets, reversedAsset],
+          clips: prev.clips.map((c) =>
+            c.id === clipId
+              ? {
+                  ...c,
+                  assetId: reversedAsset.id,
+                  sourceStartMs: 0,
+                  sourceDurationMs: reversedAsset.durationMs,
+                  durationMs: reversedAsset.durationMs,
+                  thumbnails: initialThumbs,
+                  videoProps: c.videoProps
+                    ? { ...c.videoProps, reversed: !isCurrentlyReversed }
+                    : c.videoProps,
+                }
+              : c
+          ),
+        }));
+
+        const frameCount = clamp(Math.ceil(reversedAsset.durationMs / 2500), 3, 16);
+        commands
+          .generateTimelineThumbnails({
+            path: reversedAsset.path,
+            count: frameCount,
+            width: 140,
+          })
+          .then((res) => {
+            if (res.thumbnails.length === 0) return;
+            const entry = reversedPairCacheRef.current.get(clipId);
+            if (entry?.reversed && entry.reversed.assetId === reversedAsset.id) {
+              entry.reversed.thumbnails = res.thumbnails;
+            }
+            setProject((prev) => ({
+              ...prev,
+              clips: prev.clips.map((c) =>
+                c.id === clipId ? { ...c, thumbnails: res.thumbnails } : c
+              ),
+            }));
+          })
+          .catch(() => {});
+        setErrorBanner(null);
+      } catch (err) {
+        setErrorBanner(normalizeAppError(err));
+      } finally {
+        unlisten?.();
+        setReversingClipId(null);
+        setReverseProgress(null);
+      }
     },
     [commitProject]
   );
@@ -1374,6 +2278,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
         videoProps?: Partial<VideoClipProps>;
         audioProps?: Partial<AudioClipProps>;
         captionProps?: Partial<CaptionClipProps>;
+        effectProps?: Partial<EffectClipProps>;
       },
       commitHistory = true
     ) => {
@@ -1407,6 +2312,10 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
               c.captionProps && patch.captionProps
                 ? { ...c.captionProps, ...patch.captionProps }
                 : c.captionProps,
+            effectProps:
+              c.effectProps && patch.effectProps
+                ? { ...c.effectProps, ...patch.effectProps }
+                : c.effectProps,
           };
         }),
       });
@@ -1510,6 +2419,34 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     saveVoiceProfiles(DEFAULT_VOICE_PROFILES);
   }, []);
 
+  const addPronunciationEntry = useCallback(
+    (word: string, phonetic: string, matchCase = false) => {
+      const cleanWord = word.trim();
+      const cleanPhonetic = phonetic.trim();
+      if (!cleanWord || !cleanPhonetic) return;
+      setPronunciationDict((prev) => {
+        const filtered = prev.filter(
+          (e) => e.word.trim().toLowerCase() !== cleanWord.toLowerCase()
+        );
+        const next: PronunciationEntry[] = [
+          { id: crypto.randomUUID(), word: cleanWord, phonetic: cleanPhonetic, matchCase },
+          ...filtered,
+        ];
+        savePronunciationDict(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const removePronunciationEntry = useCallback((entryId: string) => {
+    setPronunciationDict((prev) => {
+      const next = prev.filter((e) => e.id !== entryId);
+      savePronunciationDict(next);
+      return next;
+    });
+  }, []);
+
   const applyVoiceProfileToAllCaptions = useCallback(
     (profileId: string) => {
       commitProject((prev) => ({
@@ -1528,6 +2465,47 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
       }));
     },
     [commitProject]
+  );
+
+  const startLibraryDrag = useCallback(
+    (payload: LibraryDragPayload, startX: number, startY: number) => {
+      let active = false;
+
+      const onMove = (ev: MouseEvent) => {
+        const dist = Math.hypot(ev.clientX - startX, ev.clientY - startY);
+        if (!active && dist > 5) {
+          active = true;
+        }
+        if (active) {
+          setLibraryDrag({
+            payload,
+            clientX: ev.clientX,
+            clientY: ev.clientY,
+          });
+        }
+      };
+
+      const onUp = (ev: MouseEvent) => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+        if (active) {
+          setLibraryDrag(null);
+          window.dispatchEvent(
+            new CustomEvent("cutline-library-drop", {
+              detail: {
+                payload,
+                clientX: ev.clientX,
+                clientY: ev.clientY,
+              },
+            })
+          );
+        }
+      };
+
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    },
+    []
   );
 
   const undo = useCallback(() => {
@@ -1557,6 +2535,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     subscribeCurrentTime,
     isPlaying,
     selectedClipId,
+    selectedClipIds,
     selectedClip,
     activeTool,
     zoomPxPerSec,
@@ -1573,11 +2552,17 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     removeVoiceProfile,
     resetVoiceProfiles,
     applyVoiceProfileToAllCaptions,
+    pronunciationDict,
+    addPronunciationEntry,
+    removePronunciationEntry,
     setActiveTool,
     setCurrentTimeMs,
     setIsPlaying,
     togglePlayback,
     selectClip: setSelectedClipId,
+    selectClips,
+    toggleClipSelection,
+    selectAllClips,
     setZoomPxPerSec,
     setSnapEnabled,
     dismissError,
@@ -1590,6 +2575,9 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     importMediaFiles,
     addAssetToTimeline,
     addCaptionClip,
+    addEffectClip,
+    libraryDrag,
+    startLibraryDrag,
     importCaptionFile,
     generateCaptionTts,
     ttsGenerating,
@@ -1599,13 +2587,44 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     trimClip,
     splitClipAtPlayhead,
     deleteClip,
+    deleteClips,
+    hasClipboardClip: clipboardClip !== null,
+    copyClip,
+    cutClip,
+    pasteClip,
+    duplicateClip,
+    replaceClipMedia,
+    separateAudioFromClip,
+    reverseVideoClip,
+    reversingClipId,
+    reverseProgress,
     updateClipProps,
     updateTrack,
     undo,
     redo,
   };
 
-  return <EditorContext.Provider value={value}>{children}</EditorContext.Provider>;
+  return (
+    <EditorContext.Provider value={value}>
+      {children}
+      {libraryDrag && (
+        <div
+          style={{
+            left: libraryDrag.clientX + 12,
+            top: libraryDrag.clientY + 12,
+          }}
+          className="pointer-events-none fixed z-50 flex items-center gap-2 rounded-md border border-primary/70 bg-card/95 px-2.5 py-1.5 text-xs font-medium text-foreground shadow-lg backdrop-blur-sm"
+        >
+          <span className="size-2 rounded-full bg-primary" />
+          <span className="max-w-44 truncate">
+            {libraryDrag.payload.kind === "asset"
+              ? libraryDrag.payload.asset.name
+              : libraryDrag.payload.label}
+          </span>
+        </div>
+      )}
+    </EditorContext.Provider>
+  );
 }
 
 export function useEditor(): EditorContextValue {

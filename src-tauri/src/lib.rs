@@ -19,6 +19,7 @@ pub fn run() {
             media::import_media,
             media::generate_timeline_thumbnails,
             media::get_audio_waveform,
+            media::reverse_video_clip,
             captions::import_captions,
             tts::list_tts_voices,
             tts::synthesize_speech,
@@ -83,16 +84,14 @@ mod tests {
             source_start_ms: 0,
             source_duration_ms: 1000,
             video_props: Some(VideoClipProps {
-                position_x: 0.0,
-                position_y: 0.0,
-                scale: 100.0,
-                rotation: 0.0,
                 opacity: 150.0,
+                ..Default::default()
             }),
             audio_props: None,
             caption_props: None,
             thumbnails: vec![],
             waveform_peaks: vec![],
+            effect_props: None,
         });
 
         let err = validate_project(&proj).unwrap_err();
@@ -123,6 +122,7 @@ mod tests {
             caption_props: None,
             thumbnails: vec![],
             waveform_peaks: vec![],
+            effect_props: None,
         });
         proj.clips.push(TimelineClip {
             id: "c3".to_string(),
@@ -144,6 +144,7 @@ mod tests {
             }),
             thumbnails: vec![],
             waveform_peaks: vec![],
+            effect_props: None,
         });
         validate_project(&proj).expect("valid project with all clip types");
 
@@ -450,13 +451,14 @@ mod tests {
                     position_x: 10.0,
                     position_y: -10.0,
                     scale: 50.0,
-                    rotation: 0.0,
                     opacity: 85.0,
+                    ..Default::default()
                 }),
                 audio_props: None,
                 caption_props: None,
                 thumbnails: vec![],
                 waveform_peaks: vec![],
+                effect_props: None,
             },
             // Background video on the LOWER track
             TimelineClip {
@@ -469,17 +471,12 @@ mod tests {
                 duration_ms: 1000,
                 source_start_ms: 0,
                 source_duration_ms: 1000,
-                video_props: Some(VideoClipProps {
-                    position_x: 0.0,
-                    position_y: 0.0,
-                    scale: 100.0,
-                    rotation: 0.0,
-                    opacity: 100.0,
-                }),
+                video_props: Some(VideoClipProps::default()),
                 audio_props: None,
                 caption_props: None,
                 thumbnails: vec![],
                 waveform_peaks: vec![],
+                effect_props: None,
             },
         ];
 

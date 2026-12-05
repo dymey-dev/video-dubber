@@ -5,9 +5,12 @@ use crate::types::{
 };
 use crate::validation::validate_media_path;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use tauri::Emitter;
 use uuid::Uuid;
 
 #[cfg(target_os = "windows")]
@@ -15,6 +18,8 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(target_os = "windows")]
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
 pub fn resolve_binary(program: &str) -> PathBuf {
     let exe_name = if cfg!(target_os = "windows") && !program.ends_with(".exe") {
@@ -53,6 +58,13 @@ fn hidden_command(program: &str) -> Command {
     cmd
 }
 
+fn hidden_low_prio_command(program: &str) -> Command {
+    let mut cmd = Command::new(resolve_binary(program));
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+    cmd
+}
+
 #[derive(Debug, Deserialize)]
 struct FfprobeOutput {
     format: Option<FfprobeFormat>,
@@ -67,6 +79,8 @@ struct FfprobeFormat {
 #[derive(Debug, Deserialize)]
 struct FfprobeStream {
     codec_type: Option<String>,
+    codec_name: Option<String>,
+    pix_fmt: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     duration: Option<String>,
@@ -77,6 +91,8 @@ struct ProbeMetadata {
     width: Option<u32>,
     height: Option<u32>,
     has_audio: bool,
+    video_codec: Option<String>,
+    video_pix_fmt: Option<String>,
 }
 
 fn probe_media(path: &str) -> Result<ProbeMetadata, AppError> {
@@ -117,6 +133,8 @@ fn probe_media(path: &str) -> Result<ProbeMetadata, AppError> {
     let mut height = None;
     let mut has_audio = false;
     let mut stream_duration_sec: Option<f64> = None;
+    let mut video_codec: Option<String> = None;
+    let mut video_pix_fmt: Option<String> = None;
 
     if let Some(streams) = parsed.streams {
         for s in streams {
@@ -125,6 +143,10 @@ fn probe_media(path: &str) -> Result<ProbeMetadata, AppError> {
                     if width.is_none() {
                         width = s.width;
                         height = s.height;
+                    }
+                    if video_codec.is_none() {
+                        video_codec = s.codec_name.clone();
+                        video_pix_fmt = s.pix_fmt.clone();
                     }
                     if stream_duration_sec.is_none() {
                         stream_duration_sec = s.duration.as_deref().and_then(|d| d.parse::<f64>().ok());
@@ -154,6 +176,8 @@ fn probe_media(path: &str) -> Result<ProbeMetadata, AppError> {
         width,
         height,
         has_audio,
+        video_codec,
+        video_pix_fmt,
     })
 }
 
@@ -271,9 +295,19 @@ pub fn import_single_media_path(raw_path: &str) -> Result<MediaAsset, AppError> 
     };
 
     let waveform_peaks = if kind == MediaKind::Audio || (kind == MediaKind::Video && meta.has_audio) {
-        extract_waveform_peaks(raw_path, 160)
+        extract_waveform_peaks(raw_path, 360)
     } else {
         Vec::new()
+    };
+
+    let preview_path = if kind == MediaKind::Video {
+        ensure_h264_preview_proxy(
+            raw_path,
+            meta.video_codec.as_deref(),
+            meta.video_pix_fmt.as_deref(),
+        )
+    } else {
+        None
     };
 
     Ok(MediaAsset {
@@ -287,7 +321,89 @@ pub fn import_single_media_path(raw_path: &str) -> Result<MediaAsset, AppError> 
         thumbnail_data_url,
         waveform_peaks,
         has_audio: meta.has_audio,
+        preview_path,
     })
+}
+
+fn ensure_h264_preview_proxy(
+    raw_path: &str,
+    video_codec: Option<&str>,
+    video_pix_fmt: Option<&str>,
+) -> Option<String> {
+    let codec = video_codec.unwrap_or("").to_ascii_lowercase();
+    let pix_fmt = video_pix_fmt.unwrap_or("yuv420p").to_ascii_lowercase();
+    let is_web_h264 =
+        (codec == "h264" || codec == "avc1") && (pix_fmt == "yuv420p" || pix_fmt == "yuvj420p");
+    if is_web_h264 {
+        return None;
+    }
+
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    raw_path.hash(&mut hasher);
+    if let Ok(md) = std::fs::metadata(raw_path) {
+        md.len().hash(&mut hasher);
+        if let Ok(modified) = md.modified() {
+            if let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) {
+                dur.as_secs().hash(&mut hasher);
+            }
+        }
+    }
+    let key = format!("{:016x}", hasher.finish());
+
+    let proxy_dir = std::env::temp_dir().join("cutline-proxies");
+    let _ = std::fs::create_dir_all(&proxy_dir);
+    let proxy_path = proxy_dir.join(format!("{}.mp4", key));
+    if proxy_path.is_file() && std::fs::metadata(&proxy_path).map(|m| m.len() > 0).unwrap_or(false) {
+        return Some(proxy_path.to_string_lossy().to_string());
+    }
+
+    let tmp_path = proxy_dir.join(format!("{}.tmp.mp4", key));
+    let tmp_str = tmp_path.to_string_lossy().to_string();
+    let out = hidden_low_prio_command("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            raw_path,
+            "-vf",
+            "scale='min(720,iw)':-2:flags=fast_bilinear",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "fastdecode",
+            "-crf",
+            "24",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            "-ac",
+            "2",
+            "-movflags",
+            "+faststart",
+            &tmp_str,
+        ])
+        .output()
+        .ok()?;
+
+    if out.status.success() && tmp_path.is_file() {
+        let _ = std::fs::rename(&tmp_path, &proxy_path);
+        if proxy_path.is_file() {
+            return Some(proxy_path.to_string_lossy().to_string());
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    None
 }
 
 #[tauri::command]
@@ -349,15 +465,38 @@ pub fn generate_timeline_thumbnails_sync(
 
     let meta = probe_media(&request.path)?;
     let duration_sec = (meta.duration_ms as f64 / 1000.0).max(0.1);
-    let mut thumbnails = Vec::with_capacity(request.count as usize);
+    let count = request.count as usize;
+    let width = request.width.clamp(64, 320);
 
-    for i in 0..request.count {
-        let ratio = (i as f64 + 0.5) / request.count as f64;
-        let ts = (duration_sec * ratio).min((duration_sec - 0.05).max(0.0));
-        if let Some(frame) = extract_frame_data_url(&request.path, ts, request.width.clamp(64, 320)) {
-            thumbnails.push(frame);
+    let next_idx = AtomicUsize::new(0);
+    let slots: std::sync::Mutex<Vec<Option<String>>> =
+        std::sync::Mutex::new(vec![None; count]);
+    let worker_count = count.min(4);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| loop {
+                let i = next_idx.fetch_add(1, Ordering::SeqCst);
+                if i >= count {
+                    break;
+                }
+                let ratio = (i as f64 + 0.5) / count as f64;
+                let ts = (duration_sec * ratio).min((duration_sec - 0.05).max(0.0));
+                if let Some(frame) = extract_frame_data_url(&request.path, ts, width) {
+                    if let Ok(mut guard) = slots.lock() {
+                        guard[i] = Some(frame);
+                    }
+                }
+            });
         }
-    }
+    });
+
+    let thumbnails: Vec<String> = slots
+        .into_inner()
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .collect();
 
     if thumbnails.is_empty() {
         return Err(AppError::new(
@@ -393,4 +532,363 @@ pub fn get_audio_waveform_sync(request: GetWaveformRequest) -> Result<GetWavefor
 
     let peaks = extract_waveform_peaks(&request.path, request.bins as usize);
     Ok(GetWaveformResponse { peaks })
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReverseProgressPayload {
+    clip_id: String,
+    percent: f64,
+}
+
+#[tauri::command]
+pub async fn reverse_video_clip(
+    app: tauri::AppHandle,
+    clip_id: String,
+    path: String,
+    source_start_ms: i64,
+    duration_ms: i64,
+) -> Result<MediaAsset, AppError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        reverse_video_clip_sync(Some(app), &clip_id, &path, source_start_ms, duration_ms)
+    })
+    .await
+    .map_err(|e| {
+        AppError::new(
+            ErrorCode::InternalError,
+            "Video reverse background task failed.",
+            Some(e.to_string()),
+        )
+    })?
+}
+
+fn emit_reverse_progress(app: Option<&tauri::AppHandle>, clip_id: &str, percent: f64) {
+    if let Some(handle) = app {
+        let _ = handle.emit(
+            "reverse-progress",
+            ReverseProgressPayload {
+                clip_id: clip_id.to_string(),
+                percent: percent.clamp(0.0, 100.0),
+            },
+        );
+    }
+}
+
+fn reverse_video_clip_sync(
+    app: Option<tauri::AppHandle>,
+    clip_id: &str,
+    path: &str,
+    source_start_ms: i64,
+    duration_ms: i64,
+) -> Result<MediaAsset, AppError> {
+    let kind = validate_media_path(path)?;
+    if kind != MediaKind::Video {
+        return Err(AppError::validation("Only video clips can be reversed."));
+    }
+
+    let meta = probe_media(path)?;
+    let rev_dir = std::env::temp_dir().join("cutline_reverse");
+    std::fs::create_dir_all(&rev_dir).map_err(|e| {
+        AppError::new(
+            ErrorCode::InternalError,
+            "Failed to create temporary reverse directory.",
+            Some(e.to_string()),
+        )
+    })?;
+
+    let job_id = Uuid::new_v4();
+    let chunk_dir = rev_dir.join(format!("job_{}", job_id));
+    std::fs::create_dir_all(&chunk_dir).map_err(|e| {
+        AppError::new(
+            ErrorCode::InternalError,
+            "Failed to create temporary reverse chunk directory.",
+            Some(e.to_string()),
+        )
+    })?;
+
+    let out_path = rev_dir.join(format!("rev_{}.mp4", job_id));
+    let out_str = out_path.to_string_lossy().to_string();
+
+    let total_start_ms = source_start_ms.max(0);
+    let total_dur_ms = duration_ms.max(200);
+    const CHUNK_MS: i64 = 6000;
+
+    // Build chunks in reverse chronological order so concat produces reversed video
+    // while bounding per-worker RAM and maximizing multi-core throughput.
+    let mut chunks: Vec<(i64, i64)> = Vec::new();
+    let mut cursor_end = total_start_ms + total_dur_ms;
+    while cursor_end > total_start_ms {
+        let chunk_start = (cursor_end - CHUNK_MS).max(total_start_ms);
+        let chunk_dur = cursor_end - chunk_start;
+        chunks.push((chunk_start, chunk_dur));
+        cursor_end = chunk_start;
+    }
+
+    emit_reverse_progress(app.as_ref(), clip_id, 1.0);
+
+    let total_chunks = chunks.len().max(1);
+    let worker_count = total_chunks.min(3);
+    let per_worker_threads = if worker_count == 1 { "0" } else { "4" };
+
+    let next_idx = AtomicUsize::new(0);
+    let completed_ms = AtomicI64::new(0);
+    let first_err: std::sync::Mutex<Option<AppError>> = std::sync::Mutex::new(None);
+    let chunk_results: std::sync::Mutex<Vec<Option<PathBuf>>> =
+        std::sync::Mutex::new(vec![None; total_chunks]);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                loop {
+                    if first_err.lock().map(|g| g.is_some()).unwrap_or(true) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::SeqCst);
+                    if idx >= total_chunks {
+                        break;
+                    }
+
+                    let (c_start_ms, c_dur_ms) = chunks[idx];
+                    let chunk_out = chunk_dir.join(format!("chunk_{:04}.mp4", idx));
+                    let start_sec = (c_start_ms as f64) / 1000.0;
+                    let dur_sec = (c_dur_ms as f64) / 1000.0;
+
+                    let mut args = vec![
+                        "-y".to_string(),
+                        "-ss".to_string(),
+                        format!("{:.3}", start_sec),
+                        "-t".to_string(),
+                        format!("{:.3}", dur_sec),
+                        "-i".to_string(),
+                        path.to_string(),
+                        "-vf".to_string(),
+                        "reverse".to_string(),
+                    ];
+
+                    if meta.has_audio {
+                        args.push("-af".to_string());
+                        args.push("areverse".to_string());
+                        args.push("-c:a".to_string());
+                        args.push("aac".to_string());
+                    } else {
+                        args.push("-an".to_string());
+                    }
+
+                    args.extend([
+                        "-c:v".to_string(),
+                        "libx264".to_string(),
+                        "-preset".to_string(),
+                        "ultrafast".to_string(),
+                        "-tune".to_string(),
+                        "fastdecode".to_string(),
+                        "-crf".to_string(),
+                        "22".to_string(),
+                        "-threads".to_string(),
+                        per_worker_threads.to_string(),
+                        "-pix_fmt".to_string(),
+                        "yuv420p".to_string(),
+                        "-progress".to_string(),
+                        "pipe:1".to_string(),
+                        "-nostats".to_string(),
+                        chunk_out.to_string_lossy().to_string(),
+                    ]);
+
+                    let mut child = match hidden_low_prio_command("ffmpeg")
+                        .args(&args)
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                    {
+                        Ok(c) => c,
+                        Err(e) => {
+                            if let Ok(mut g) = first_err.lock() {
+                                if g.is_none() {
+                                    *g = Some(AppError::new(
+                                        ErrorCode::InternalError,
+                                        "Could not run FFmpeg to reverse video.",
+                                        Some(e.to_string()),
+                                    ));
+                                }
+                            }
+                            break;
+                        }
+                    };
+
+                    if let Some(stdout_pipe) = child.stdout.take() {
+                        let reader = BufReader::new(stdout_pipe);
+                        let mut last_pct = -1.0_f64;
+                        for line in reader.lines().map_while(Result::ok) {
+                            if let Some(val) = line.strip_prefix("out_time_us=") {
+                                if let Ok(us) = val.trim().parse::<i64>() {
+                                    let done_so_far = completed_ms.load(Ordering::Relaxed);
+                                    let chunk_done = (us as f64 / 1000.0).min(c_dur_ms as f64);
+                                    let overall = ((done_so_far as f64
+                                        + (chunk_done / worker_count as f64))
+                                        / total_dur_ms as f64)
+                                        * 95.0;
+                                    if (overall - last_pct).abs() >= 2.0 {
+                                        last_pct = overall;
+                                        emit_reverse_progress(
+                                            app.as_ref(),
+                                            clip_id,
+                                            overall.clamp(1.0, 95.0),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let output = match child.wait_with_output() {
+                        Ok(o) => o,
+                        Err(e) => {
+                            if let Ok(mut g) = first_err.lock() {
+                                if g.is_none() {
+                                    *g = Some(AppError::new(
+                                        ErrorCode::InternalError,
+                                        "Failed waiting for FFmpeg reverse process.",
+                                        Some(e.to_string()),
+                                    ));
+                                }
+                            }
+                            break;
+                        }
+                    };
+
+                    if !output.status.success() {
+                        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+                        if let Ok(mut g) = first_err.lock() {
+                            if g.is_none() {
+                                *g = Some(AppError::new(
+                                    ErrorCode::InternalError,
+                                    "FFmpeg failed to reverse video clip.",
+                                    Some(stderr),
+                                ));
+                            }
+                        }
+                        break;
+                    }
+
+                    let new_done = completed_ms.fetch_add(c_dur_ms, Ordering::SeqCst) + c_dur_ms;
+                    let done_pct =
+                        ((new_done as f64) / (total_dur_ms as f64) * 95.0).clamp(1.0, 95.0);
+                    emit_reverse_progress(app.as_ref(), clip_id, done_pct);
+
+                    if let Ok(mut res) = chunk_results.lock() {
+                        res[idx] = Some(chunk_out);
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().ok().flatten() {
+        let _ = std::fs::remove_dir_all(&chunk_dir);
+        return Err(err);
+    }
+
+    let chunk_paths: Vec<PathBuf> = chunk_results
+        .into_inner()
+        .map_err(|_| AppError::new(ErrorCode::InternalError, "Reverse lock poisoned.", None))?
+        .into_iter()
+        .flatten()
+        .collect();
+
+    if chunk_paths.len() != total_chunks {
+        let _ = std::fs::remove_dir_all(&chunk_dir);
+        return Err(AppError::new(
+            ErrorCode::InternalError,
+            "Some reversed segments failed to complete.",
+            None,
+        ));
+    }
+
+    if chunk_paths.len() == 1 {
+        std::fs::rename(&chunk_paths[0], &out_path)
+            .or_else(|_| std::fs::copy(&chunk_paths[0], &out_path).map(|_| ()))
+            .map_err(|e| {
+                let _ = std::fs::remove_dir_all(&chunk_dir);
+                AppError::new(
+                    ErrorCode::InternalError,
+                    "Failed to finalize reversed video clip.",
+                    Some(e.to_string()),
+                )
+            })?;
+    } else {
+        let list_path = chunk_dir.join("concat_list.txt");
+        let list_content = chunk_paths
+            .iter()
+            .map(|p| {
+                let escaped = p.to_string_lossy().replace('\'', "'\\''");
+                format!("file '{}'", escaped)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        std::fs::write(&list_path, list_content).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&chunk_dir);
+            AppError::new(
+                ErrorCode::InternalError,
+                "Failed to write reverse concat list.",
+                Some(e.to_string()),
+            )
+        })?;
+
+        let concat_out = hidden_low_prio_command("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                &list_path.to_string_lossy(),
+                "-c",
+                "copy",
+                &out_str,
+            ])
+            .output()
+            .map_err(|e| {
+                let _ = std::fs::remove_dir_all(&chunk_dir);
+                AppError::new(
+                    ErrorCode::InternalError,
+                    "Failed to concatenate reversed video segments.",
+                    Some(e.to_string()),
+                )
+            })?;
+
+        if !concat_out.status.success() {
+            let stderr = String::from_utf8_lossy(&concat_out.stderr).to_string();
+            let _ = std::fs::remove_dir_all(&chunk_dir);
+            return Err(AppError::new(
+                ErrorCode::InternalError,
+                "FFmpeg concat failed for reversed video.",
+                Some(stderr),
+            ));
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&chunk_dir);
+    emit_reverse_progress(app.as_ref(), clip_id, 100.0);
+
+    let thumb = extract_frame_data_url(&out_str, 0.0, 320);
+    let name = Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| format!("{} (Reversed)", n))
+        .unwrap_or_else(|| "Reversed Video".to_string());
+
+    Ok(MediaAsset {
+        id: Uuid::new_v4().to_string(),
+        name,
+        path: out_str,
+        kind: MediaKind::Video,
+        duration_ms: total_dur_ms,
+        width: meta.width,
+        height: meta.height,
+        thumbnail_data_url: thumb,
+        waveform_peaks: Vec::new(),
+        has_audio: meta.has_audio,
+        preview_path: None,
+    })
 }

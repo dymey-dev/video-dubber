@@ -16,7 +16,6 @@ import {
 import type { MediaAsset } from "@/bindings/MediaAsset";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
@@ -54,13 +53,14 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
     updateClipProps,
     voiceProfiles,
     applyVoiceProfileToAllCaptions,
+    addEffectClip,
+    startLibraryDrag,
     selectClip,
     deleteClip,
     setCurrentTimeMs,
     setIsPlaying,
   } = useEditor();
 
-  const [captionText, setCaptionText] = useState("New caption");
   const [captionsListOpen, setCaptionsListOpen] = useState(false);
   const [isDragHover, setIsDragHover] = useState(false);
 
@@ -98,12 +98,12 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
   const renderAssetCard = (asset: MediaAsset) => (
     <div
       key={asset.id}
-      draggable
-      onDragStart={(e) => {
-        e.dataTransfer.setData("application/x-cutline-asset", asset.id);
-        e.dataTransfer.effectAllowed = "copy";
+      onMouseDown={(e) => {
+        if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
+        e.preventDefault();
+        startLibraryDrag({ kind: "asset", asset }, e.clientX, e.clientY);
       }}
-      className="group flex flex-col gap-1.5 rounded-md border border-border bg-card p-2 transition-colors hover:border-ring/60 cursor-grab active:cursor-grabbing"
+      className="group flex select-none flex-col gap-1.5 rounded-md border border-border bg-card p-2 transition-colors hover:border-ring/60 cursor-grab active:cursor-grabbing"
     >
       <div className="relative flex h-24 w-full items-center justify-center overflow-hidden rounded-sm bg-muted">
         {asset.kind === "image" ? (
@@ -159,7 +159,7 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
 
   const audioAssets = project.assets.filter((a) => a.kind === "audio");
   const captionClips = project.clips
-    .filter((c) => c.kind === "captions")
+    .filter((c) => c.kind === "captions" && !c.captionProps?.isText)
     .sort((a, b) => a.startMs - b.startMs);
   const showCaptionsList = captionClips.length > 0 || captionsListOpen;
 
@@ -272,28 +272,44 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
           )}
 
           {activeTool === "text" && (
-            <div className="flex flex-col gap-3">
-              <div className="flex flex-col gap-1.5">
-                <Label htmlFor="text-draft-input">Text</Label>
-                <Input
-                  id="text-draft-input"
-                  value={captionText}
-                  onChange={(e) => setCaptionText(e.target.value)}
-                  placeholder="Enter text..."
-                />
-              </div>
-              <Button
-                variant="default"
-                size="sm"
-                onClick={() => addCaptionClip(captionText)}
+            <div className="flex flex-col gap-2.5">
+              <span className="text-xs font-semibold text-foreground">Basic</span>
+              <button
+                type="button"
+                onClick={() =>
+                  addCaptionClip("Add heading", undefined, 3000, {
+                    fontSize: 36,
+                    bold: true,
+                    alignment: "center",
+                    backgroundColor: null,
+                    letterSpacing: 0,
+                    lineSpacing: 0,
+                    verticalAlignment: "middle",
+                    isText: true,
+                  })
+                }
+                className="flex h-14 w-full items-center justify-center rounded-lg border border-border/60 bg-muted/70 px-3 text-lg font-bold text-foreground transition-colors hover:border-primary/50 hover:bg-muted cursor-pointer"
               >
-                <CaptionsIcon data-icon="inline-start" />
-                Add Text at Playhead
-              </Button>
-              <p className="text-[11px] leading-relaxed text-muted-foreground">
-                Text overlays are placed on the Captions track at the current playhead position and
-                can be styled in the Inspector.
-              </p>
+                Add heading
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  addCaptionClip("Add body text", undefined, 3000, {
+                    fontSize: 20,
+                    bold: false,
+                    alignment: "center",
+                    backgroundColor: null,
+                    letterSpacing: 0,
+                    lineSpacing: 0,
+                    verticalAlignment: "middle",
+                    isText: true,
+                  })
+                }
+                className="flex h-14 w-full items-center justify-center rounded-lg border border-border/60 bg-muted/70 px-3 text-xs font-semibold text-foreground transition-colors hover:border-primary/50 hover:bg-muted cursor-pointer"
+              >
+                Add body text
+              </button>
             </div>
           )}
 
@@ -576,65 +592,50 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
 
           {activeTool === "effects" && (
             <div className="flex flex-col gap-3">
-              {selectedClip?.kind === "video" && selectedClip.videoProps ? (
-                <>
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-medium text-foreground">Quick Presets</span>
-                    <Badge variant="secondary">{selectedClip.name}</Badge>
+              <div>
+                <div className="mb-1.5 flex items-center justify-between">
+                  <span className="text-xs font-medium text-foreground">Video Effects</span>
+                  <span className="text-[10px] text-muted-foreground">Drag to clip or track</span>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div
+                    onMouseDown={(e) => {
+                      if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
+                      e.preventDefault();
+                      startLibraryDrag(
+                        { kind: "effect", effectType: "blur", label: "Blur" },
+                        e.clientX,
+                        e.clientY
+                      );
+                    }}
+                    className="group relative flex select-none cursor-grab flex-col overflow-hidden rounded-lg border border-border/80 bg-card transition-colors hover:border-primary/60 active:cursor-grabbing"
+                  >
+                    <div className="relative flex h-16 items-center justify-center overflow-hidden bg-muted/60">
+                      <div className="absolute inset-0 bg-gradient-to-br from-primary/20 via-muted to-accent/20 blur-[3px]" />
+                      <SparklesIcon className="relative z-10 size-5 text-primary" />
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="icon-sm"
+                        className="absolute right-1.5 bottom-1.5 z-10 opacity-0 shadow-sm transition-opacity group-hover:opacity-100"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          addEffectClip("blur", 50);
+                        }}
+                        title="Add Blur effect clip"
+                      >
+                        <PlusIcon className="size-3.5" />
+                      </Button>
+                    </div>
+                    <div className="flex items-center justify-between px-2 py-1.5">
+                      <span className="text-xs font-medium text-foreground">Blur</span>
+                      <Badge variant="outline" className="px-1 py-0 text-[9px]">
+                        50%
+                      </Badge>
+                    </div>
                   </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() =>
-                        updateClipProps(selectedClip.id, {
-                          videoProps: { opacity: 100, scale: 100, rotation: 0 },
-                        })
-                      }
-                    >
-                      <SparklesIcon data-icon="inline-start" />
-                      Reset
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() =>
-                        updateClipProps(selectedClip.id, {
-                          videoProps: { opacity: 70 },
-                        })
-                      }
-                    >
-                      70% Opacity
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() =>
-                        updateClipProps(selectedClip.id, {
-                          videoProps: { scale: 115 },
-                        })
-                      }
-                    >
-                      Zoom 115%
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() =>
-                        updateClipProps(selectedClip.id, {
-                          videoProps: { rotation: 90 },
-                        })
-                      }
-                    >
-                      Rotate 90°
-                    </Button>
-                  </div>
-                </>
-              ) : (
-                <p className="py-4 text-center text-xs text-muted-foreground">
-                  Select a video clip on the Timeline to apply quick transform or opacity presets.
-                </p>
-              )}
+                </div>
+              </div>
             </div>
           )}
         </div>

@@ -11,6 +11,7 @@ import type { ImportCaptionsResponse } from "@/bindings/ImportCaptionsResponse";
 import type { ImportMediaRequest } from "@/bindings/ImportMediaRequest";
 import type { ImportMediaResponse } from "@/bindings/ImportMediaResponse";
 import type { ListTtsVoicesResponse } from "@/bindings/ListTtsVoicesResponse";
+import type { MediaAsset } from "@/bindings/MediaAsset";
 import type { NewProjectRequest } from "@/bindings/NewProjectRequest";
 import type { OpenProjectRequest } from "@/bindings/OpenProjectRequest";
 import type { ProjectDocument } from "@/bindings/ProjectDocument";
@@ -121,6 +122,20 @@ export const commands = {
 
   async getAudioWaveform(request: GetWaveformRequest): Promise<GetWaveformResponse> {
     return invokeTyped<GetWaveformResponse>("get_audio_waveform", { request });
+  },
+
+  async reverseVideoClip(
+    clipId: string,
+    path: string,
+    sourceStartMs: number,
+    durationMs: number
+  ): Promise<MediaAsset> {
+    return invokeTyped<MediaAsset>("reverse_video_clip", {
+      clipId,
+      path,
+      sourceStartMs,
+      durationMs,
+    });
   },
 
   async importCaptions(request: ImportCaptionsRequest): Promise<ImportCaptionsResponse> {

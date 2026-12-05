@@ -423,6 +423,14 @@ fn export_project_with_progress(
         .collect();
     caption_clips.sort_by_key(|c| c.start_ms);
 
+    let mut effect_clips: Vec<&TimelineClip> = request
+        .project
+        .clips
+        .iter()
+        .filter(|c| c.kind == TrackKind::Effects && c.effect_props.is_some())
+        .collect();
+    effect_clips.sort_by_key(|c| c.start_ms);
+
     let mut ffmpeg_args: Vec<String> = vec!["-y".to_string()];
     let mut filter_lines: Vec<String> = Vec::new();
     let mut input_idx: usize = 0;
@@ -453,12 +461,29 @@ fn export_project_with_progress(
                 && (vp.scale - 100.0).abs() < 0.01
                 && vp.rotation.abs() < 0.01
                 && vp.opacity >= 99.9
+                && vp.mask_type == "none"
+                && vp.brightness.abs() < 0.01
+                && vp.contrast.abs() < 0.01
+                && vp.saturation.abs() < 0.01
+                && vp.temperature.abs() < 0.01
+                && !vp.stabilize
+                && !vp.reduce_noise
+                && !vp.remove_flicker
+                && !vp.flip_horizontal
+                && !vp.reversed
+                && vp.crop_x <= 0.1
+                && vp.crop_y <= 0.1
+                && vp.crop_w >= 99.9
+                && vp.crop_h >= 99.9
+                && vp.blur.abs() < 0.01
+                && vp.blend_mode == "normal"
         })
         .unwrap_or(false);
 
     let can_copy_video = is_single_default_video
         && format_lower != "gif"
         && caption_clips.is_empty()
+        && effect_clips.is_empty()
         && single_video_asset
             .map(|(clip, asset)| {
                 clip.source_start_ms == 0
@@ -602,10 +627,64 @@ fn export_project_with_progress(
             let dx = vp.position_x * coord_scale;
             let dy = vp.position_y * coord_scale;
 
-            let mut vchain = format!(
-                "[{}:v]scale=w='max(2,trunc(iw*min({}/iw,{}/ih)*{:.4}/2)*2)':h='max(2,trunc(ih*min({}/iw,{}/ih)*{:.4}/2)*2)':flags=bicubic,format=rgba",
-                cur_in, out_w, out_h, scale_factor, out_w, out_h, scale_factor
+            let cx = (vp.crop_x / 100.0).clamp(0.0, 0.99);
+            let cy = (vp.crop_y / 100.0).clamp(0.0, 0.99);
+            let cw = (vp.crop_w / 100.0).clamp(0.01, 1.0 - cx);
+            let ch = (vp.crop_h / 100.0).clamp(0.01, 1.0 - cy);
+            let has_crop = cx > 0.001 || cy > 0.001 || cw < 0.999 || ch < 0.999;
+
+            let mut vchain = format!("[{}:v]", cur_in);
+            if has_crop {
+                let _ = write!(
+                    vchain,
+                    "crop=w='max(2,trunc(iw*{:.4}/2)*2)':h='max(2,trunc(ih*{:.4}/2)*2)':x='trunc(iw*{:.4})':y='trunc(ih*{:.4})',",
+                    cw, ch, cx, cy
+                );
+            }
+            let _ = write!(
+                vchain,
+                "scale=w='max(2,trunc(iw*min({}/iw,{}/ih)*{:.4}/2)*2)':h='max(2,trunc(ih*min({}/iw,{}/ih)*{:.4}/2)*2)':flags=bicubic,format=rgba",
+                out_w, out_h, scale_factor, out_w, out_h, scale_factor
             );
+
+            if vp.flip_horizontal {
+                let _ = write!(vchain, ",hflip");
+            }
+
+            if vp.stabilize {
+                let _ = write!(vchain, ",deshake");
+            }
+
+            if vp.reduce_noise {
+                let _ = write!(vchain, ",hqdn3d=4:3:6:4.5");
+            }
+
+            if vp.remove_flicker {
+                let _ = write!(vchain, ",deflicker");
+            }
+
+            if vp.brightness.abs() > 0.1 || vp.contrast.abs() > 0.1 || vp.saturation.abs() > 0.1 {
+                let b = (vp.brightness / 100.0).clamp(-1.0, 1.0);
+                let c = (1.0 + vp.contrast / 100.0).clamp(0.0, 2.0);
+                let s = (1.0 + vp.saturation / 100.0).clamp(0.0, 3.0);
+                let _ = write!(
+                    vchain,
+                    ",eq=brightness={:.3}:contrast={:.3}:saturation={:.3},format=rgba",
+                    b, c, s
+                );
+            }
+
+            if vp.temperature.abs() > 0.1 {
+                let t = (vp.temperature / 200.0).clamp(-0.5, 0.5);
+                let _ = write!(vchain, ",colorbalance=rs={:.3}:bs={:.3}", t, -t);
+            }
+
+            if vp.blur > 0.1 {
+                let sigma = (vp.blur / 100.0) * 18.0 * (out_w.min(out_h) as f64 / 720.0);
+                if sigma > 0.05 {
+                    let _ = write!(vchain, ",gblur=sigma={:.2}", sigma);
+                }
+            }
 
             if opacity < 0.999 {
                 let _ = write!(vchain, ",colorchannelmixer=aa={:.3}", opacity);
@@ -644,6 +723,40 @@ fn export_project_with_progress(
                         cur_in, dur_sec, track_vol, clip.start_ms, clip.start_ms, a_label
                     ));
                     audio_mix_labels.push(format!("[{}]", a_label));
+                }
+            }
+        }
+    }
+
+    // 2b. Standalone Effect clips (e.g. Blur) applied over the composited video frame
+    if !can_copy_video && !effect_clips.is_empty() {
+        let short_side_scale = out_w.min(out_h) as f64 / 720.0;
+        for (eff_idx, eff_clip) in effect_clips.iter().enumerate() {
+            let Some(ep) = eff_clip.effect_props.as_ref() else {
+                continue;
+            };
+            if ep.effect_type == "blur" && ep.blur > 0.1 {
+                let sigma = (ep.blur / 100.0) * 18.0 * short_side_scale;
+                if sigma > 0.05 {
+                    let start_sec = (eff_clip.start_ms as f64) / 1000.0;
+                    let end_sec = ((eff_clip.start_ms + eff_clip.duration_ms) as f64) / 1000.0;
+                    let dry_label = format!("veff_dry_{}", eff_idx);
+                    let wet_label = format!("veff_wet_{}", eff_idx);
+                    let blur_label = format!("veff_blur_{}", eff_idx);
+                    let out_label = format!("veff_out_{}", eff_idx);
+                    filter_lines.push(format!(
+                        "[{}]split=2[{}][{}]",
+                        last_video_label, dry_label, wet_label
+                    ));
+                    filter_lines.push(format!(
+                        "[{}]gblur=sigma={:.2}[{}]",
+                        wet_label, sigma, blur_label
+                    ));
+                    filter_lines.push(format!(
+                        "[{}][{}]overlay=enable='between(t,{:.3},{:.3})':eof_action=pass[{}]",
+                        dry_label, blur_label, start_sec, end_sec, out_label
+                    ));
+                    last_video_label = out_label;
                 }
             }
         }
@@ -730,6 +843,27 @@ fn export_project_with_progress(
         );
         if (speed - 1.0).abs() > 0.01 {
             let _ = write!(achain, ",{}", build_atempo_chain(speed));
+        }
+        if let Some(vc) = ap.voice_changer.as_deref() {
+            let vc_filter = match vc {
+                "autotune" => Some(",chorus=0.5:0.9:50|60:0.4|0.32:0.25|0.4:2|1.3,treble=g=2"),
+                "valley" => Some(",aecho=0.8:0.88:120|240:0.4|0.25,lowpass=f=3500"),
+                "3d-surround" => Some(",apulsator=mode=sine:hz=0.25:width=0.9:amount=0.8"),
+                "teenager" => Some(",asetrate=48000*1.12,aresample=48000,atempo=0.8929"),
+                "energetic" => Some(",asetrate=48000*1.08,aresample=48000,atempo=0.9259,treble=g=3"),
+                "sweet" => Some(",asetrate=48000*1.18,aresample=48000,atempo=0.8475,equalizer=f=2400:width_type=o:width=1.5:g=3"),
+                "elf" => Some(",asetrate=48000*1.38,aresample=48000,atempo=0.7246"),
+                "deep" => Some(",asetrate=48000*0.78,aresample=48000,atempo=1.2821,bass=g=4"),
+                "high" => Some(",asetrate=48000*1.28,aresample=48000,atempo=0.7813"),
+                "low" => Some(",asetrate=48000*0.84,aresample=48000,atempo=1.1905"),
+                "robot" => Some(",afftfilt=real='hypot(re,im)*sin(0)':imag='hypot(re,im)*cos(0)':win_size=512:overlap=0.75"),
+                "echo" => Some(",aecho=0.8:0.85:90|180:0.45|0.25"),
+                "telephone" => Some(",highpass=f=300,lowpass=f=3400,acompressor=threshold=-20dB:ratio=4"),
+                _ => None,
+            };
+            if let Some(f) = vc_filter {
+                achain.push_str(f);
+            }
         }
         if ap.fade_in_ms > 0 {
             let fade_in_sec = ((ap.fade_in_ms as f64) / 1000.0).min(dur_sec);

@@ -30,6 +30,7 @@ pub enum TrackKind {
     Captions,
     Video,
     Audio,
+    Effects,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, PartialEq, Eq)]
@@ -66,6 +67,8 @@ pub struct MediaAsset {
     pub thumbnail_data_url: Option<String>,
     pub waveform_peaks: Vec<f32>,
     pub has_audio: bool,
+    #[serde(default)]
+    pub preview_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -77,6 +80,58 @@ pub struct VideoClipProps {
     pub scale: f64,
     pub rotation: f64,
     pub opacity: f64,
+    #[serde(default = "default_mask_type")]
+    pub mask_type: String,
+    #[serde(default)]
+    pub mask_feather: f64,
+    #[serde(default = "default_hundred")]
+    pub mask_size: f64,
+    #[serde(default)]
+    pub mask_position_x: f64,
+    #[serde(default)]
+    pub mask_position_y: f64,
+    #[serde(default)]
+    pub mask_rotation: f64,
+    #[serde(default)]
+    pub mask_invert: bool,
+    #[serde(default)]
+    pub brightness: f64,
+    #[serde(default)]
+    pub contrast: f64,
+    #[serde(default)]
+    pub saturation: f64,
+    #[serde(default)]
+    pub temperature: f64,
+    #[serde(default = "default_blend_mode")]
+    pub blend_mode: String,
+    #[serde(default)]
+    pub stabilize: bool,
+    #[serde(default)]
+    pub reduce_noise: bool,
+    #[serde(default)]
+    pub remove_flicker: bool,
+    #[serde(default)]
+    pub flip_horizontal: bool,
+    #[serde(default)]
+    pub reversed: bool,
+    #[serde(default)]
+    pub crop_x: f64,
+    #[serde(default)]
+    pub crop_y: f64,
+    #[serde(default = "default_hundred")]
+    pub crop_w: f64,
+    #[serde(default = "default_hundred")]
+    pub crop_h: f64,
+    #[serde(default)]
+    pub blur: f64,
+}
+
+fn default_mask_type() -> String {
+    "none".to_string()
+}
+
+fn default_blend_mode() -> String {
+    "normal".to_string()
 }
 
 impl Default for VideoClipProps {
@@ -87,6 +142,28 @@ impl Default for VideoClipProps {
             scale: 100.0,
             rotation: 0.0,
             opacity: 100.0,
+            mask_type: default_mask_type(),
+            mask_feather: 0.0,
+            mask_size: 100.0,
+            mask_position_x: 0.0,
+            mask_position_y: 0.0,
+            mask_rotation: 0.0,
+            mask_invert: false,
+            brightness: 0.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            temperature: 0.0,
+            blend_mode: default_blend_mode(),
+            stabilize: false,
+            reduce_noise: false,
+            remove_flicker: false,
+            flip_horizontal: false,
+            reversed: false,
+            crop_x: 0.0,
+            crop_y: 0.0,
+            crop_w: 100.0,
+            crop_h: 100.0,
+            blur: 0.0,
         }
     }
 }
@@ -104,6 +181,8 @@ pub struct AudioClipProps {
     pub speed: f64,
     #[serde(default)]
     pub preserve_pitch: bool,
+    #[serde(default)]
+    pub voice_changer: Option<String>,
 }
 
 fn default_speed() -> f64 {
@@ -118,6 +197,7 @@ impl Default for AudioClipProps {
             fade_out_ms: 0,
             speed: 1.0,
             preserve_pitch: false,
+            voice_changer: None,
         }
     }
 }
@@ -175,6 +255,14 @@ pub struct CaptionClipProps {
     pub preset_id: Option<String>,
     #[serde(default)]
     pub voice_profile_id: Option<String>,
+    #[serde(default)]
+    pub is_text: bool,
+    #[serde(default)]
+    pub letter_spacing: f64,
+    #[serde(default)]
+    pub line_spacing: f64,
+    #[serde(default)]
+    pub vertical_alignment: Option<String>,
 }
 
 fn default_font_family() -> String {
@@ -223,7 +311,7 @@ impl Default for CaptionClipProps {
             fill_color: default_fill_color(),
             stroke_color: None,
             stroke_width: default_stroke_width(),
-            background_color: Some("#172033".to_string()),
+            background_color: None,
             shadow_color: None,
             background_opacity: 100.0,
             shadow_opacity: 90.0,
@@ -238,6 +326,37 @@ impl Default for CaptionClipProps {
             rotation: 0.0,
             preset_id: None,
             voice_profile_id: None,
+            is_text: false,
+            letter_spacing: 0.0,
+            line_spacing: 0.0,
+            vertical_alignment: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/bindings/")]
+pub struct EffectClipProps {
+    #[serde(default = "default_effect_type")]
+    pub effect_type: String,
+    #[serde(default = "default_effect_blur")]
+    pub blur: f64,
+}
+
+fn default_effect_type() -> String {
+    "blur".to_string()
+}
+
+fn default_effect_blur() -> f64 {
+    50.0
+}
+
+impl Default for EffectClipProps {
+    fn default() -> Self {
+        Self {
+            effect_type: default_effect_type(),
+            blur: default_effect_blur(),
         }
     }
 }
@@ -262,6 +381,8 @@ pub struct TimelineClip {
     pub video_props: Option<VideoClipProps>,
     pub audio_props: Option<AudioClipProps>,
     pub caption_props: Option<CaptionClipProps>,
+    #[serde(default)]
+    pub effect_props: Option<EffectClipProps>,
     pub thumbnails: Vec<String>,
     pub waveform_peaks: Vec<f32>,
 }

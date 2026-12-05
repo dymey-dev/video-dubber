@@ -1,12 +1,21 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import {
+  AudioLinesIcon,
   CaptionsIcon,
+  ClipboardPasteIcon,
+  CopyIcon,
+  CopyPlusIcon,
+  CropIcon,
   FilmIcon,
+  FlipHorizontal2Icon,
+  Loader2Icon,
   MagnetIcon,
   MusicIcon,
-  PlusIcon,
+  RefreshCwIcon,
+  RotateCcwIcon,
   ScissorsIcon,
+  SparklesIcon,
   Trash2Icon,
   Volume2Icon,
   VolumeXIcon,
@@ -15,14 +24,8 @@ import {
 } from "lucide-react";
 import type { TimelineClip } from "@/bindings/TimelineClip";
 import type { TimelineTrack } from "@/bindings/TimelineTrack";
+import { CropDialog } from "@/components/editor/CropDialog";
 import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuGroup,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -33,6 +36,7 @@ import {
   resolveSameTrackNonOverlap,
   useEditor,
   type ClipLayerDropTarget,
+  type LibraryDragPayload,
 } from "@/store/editorStore";
 
 interface TimelinePanelProps {
@@ -42,17 +46,93 @@ interface TimelinePanelProps {
 
 const TRACK_HEADER_WIDTH = 200;
 
-const WaveformBars = React.memo(function WaveformBars({ peaks }: { peaks: number[] }) {
+const WaveformBars = React.memo(function WaveformBars({
+  peaks,
+  widthPx,
+  sourceStartMs,
+  durationMs,
+  sourceDurationMs,
+  speed,
+}: {
+  peaks: number[];
+  widthPx: number;
+  sourceStartMs: number;
+  durationMs: number;
+  sourceDurationMs: number;
+  speed: number;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || peaks.length === 0) return;
+    const drawW = Math.max(8, Math.floor(widthPx - 8));
+    const drawH = 26;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    canvas.width = Math.round(drawW * dpr);
+    canvas.height = Math.round(drawH * dpr);
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, drawW, drawH);
+
+    const color = getComputedStyle(canvas).color || "#14b8a6";
+    ctx.fillStyle = color;
+
+    const totalSrcMs = Math.max(1, sourceDurationMs);
+    const startRatio = clamp(sourceStartMs / totalSrcMs, 0, 0.99);
+    const spanRatio = clamp((durationMs * Math.max(0.1, speed)) / totalSrcMs, 0.01, 1 - startRatio);
+    const startIdx = startRatio * (peaks.length - 1);
+    const endIdx = Math.min(peaks.length - 1, (startRatio + spanRatio) * (peaks.length - 1));
+    const idxSpan = Math.max(0.001, endIdx - startIdx);
+
+    const barW = 2;
+    const gap = 1;
+    const step = barW + gap;
+    const barCount = Math.max(1, Math.floor((drawW + gap) / step));
+    const midY = drawH / 2;
+
+    for (let i = 0; i < barCount; i++) {
+      const t0 = startIdx + (i / barCount) * idxSpan;
+      const t1 = startIdx + ((i + 1) / barCount) * idxSpan;
+      const lo = Math.floor(t0);
+      const hi = Math.min(peaks.length - 1, Math.ceil(t1));
+
+      let peak = 0;
+      if (hi <= lo + 1 && idxSpan < barCount) {
+        const frac = t0 - lo;
+        const a = peaks[lo] ?? 0;
+        const b = peaks[Math.min(peaks.length - 1, lo + 1)] ?? a;
+        peak = a + (b - a) * frac;
+      } else {
+        for (let j = lo; j <= hi; j++) {
+          const v = peaks[j] ?? 0;
+          if (v > peak) peak = v;
+        }
+      }
+
+      const curved = Math.pow(clamp(peak, 0, 1), 0.72);
+      const barH = Math.max(2, Math.round(curved * (drawH - 2)));
+      const x = i * step;
+      const y = midY - barH / 2;
+      const r = Math.min(1, barW / 2);
+
+      ctx.beginPath();
+      ctx.roundRect(x, y, barW, barH, r);
+      ctx.fill();
+    }
+  }, [peaks, widthPx, sourceStartMs, durationMs, sourceDurationMs, speed]);
+
   if (peaks.length === 0) return null;
   return (
-    <div className="pointer-events-none absolute inset-x-1 bottom-1 top-4 flex items-center gap-[1px] overflow-hidden opacity-85">
-      {peaks.map((peak, idx) => (
-        <div
-          key={idx}
-          style={{ height: `${Math.max(12, Math.round(peak * 100))}%` }}
-          className="min-w-[1px] flex-1 rounded-full bg-audio-waveform"
-        />
-      ))}
+    <div className="pointer-events-none absolute inset-x-1 bottom-1 top-4 flex items-center overflow-hidden opacity-90">
+      <canvas
+        ref={canvasRef}
+        style={{ width: Math.max(8, Math.floor(widthPx - 8)), height: 26 }}
+        className="block text-audio-waveform"
+      />
     </div>
   );
 });
@@ -63,20 +143,36 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
     getCurrentTimeMs,
     subscribeCurrentTime,
     selectedClipId,
+    selectedClipIds,
     selectedClip,
     zoomPxPerSec,
     snapEnabled,
     totalDurationMs,
     setCurrentTimeMs,
     selectClip,
+    selectClips,
+    toggleClipSelection,
     setZoomPxPerSec,
     setSnapEnabled,
     addAssetToTimeline,
-    addAudioTrack,
+    addEffectClip,
+    libraryDrag,
     moveClip,
     trimClip,
     splitClipAtPlayhead,
     deleteClip,
+    deleteClips,
+    hasClipboardClip,
+    copyClip,
+    cutClip,
+    pasteClip,
+    duplicateClip,
+    replaceClipMedia,
+    separateAudioFromClip,
+    reverseVideoClip,
+    reversingClipId,
+    reverseProgress,
+    updateClipProps,
     updateTrack,
   } = useEditor();
 
@@ -86,6 +182,19 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
   const playheadRef = useRef<HTMLDivElement | null>(null);
   const timecodeRef = useRef<HTMLSpanElement | null>(null);
   const [snapGuideMs, setSnapGuideMs] = useState<number | null>(null);
+  const [marqueeRect, setMarqueeRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [cropOpen, setCropOpen] = useState(false);
+  const [contextMenu, setContextMenu] = useState<{
+    clipId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const [dragState, setDragState] = useState<{
     clipId: string;
     origStartMs: number;
@@ -197,7 +306,7 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
 
   const resolveClipLayerTargetFromEntries = (
     clientY: number,
-    clip: TimelineClip,
+    _clip: TimelineClip,
     entries: { track: TimelineTrack; rect: DOMRect }[],
     canSpawnNewLayer: boolean
   ): ClipLayerDropTarget | null => {
@@ -236,9 +345,66 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
     return null;
   };
 
+  const startMarqueeSelect = (e: React.MouseEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const baseIds = e.ctrlKey || e.metaKey ? [...selectedClipIds] : [];
+    let moved = false;
+
+    const onMove = (ev: MouseEvent) => {
+      if (!moved && Math.hypot(ev.clientX - startX, ev.clientY - startY) > 4) {
+        moved = true;
+      }
+      if (!moved) return;
+
+      const left = Math.min(startX, ev.clientX);
+      const top = Math.min(startY, ev.clientY);
+      const right = Math.max(startX, ev.clientX);
+      const bottom = Math.max(startY, ev.clientY);
+      setMarqueeRect({ left, top, width: right - left, height: bottom - top });
+
+      const container = tracksContainerRef.current;
+      if (!container) return;
+      const clipEls = container.querySelectorAll<HTMLElement>("[data-drop-clip-id]");
+      const hitIds: string[] = [];
+      clipEls.forEach((el) => {
+        const id = el.dataset.dropClipId;
+        if (!id) return;
+        const r = el.getBoundingClientRect();
+        if (r.right >= left && r.left <= right && r.bottom >= top && r.top <= bottom) {
+          hitIds.push(id);
+        }
+      });
+      selectClips([...baseIds, ...hitIds]);
+    };
+
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      setMarqueeRect(null);
+      if (!moved && !e.ctrlKey && !e.metaKey) {
+        selectClip(null);
+      }
+    };
+
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
   const startClipDrag = (e: React.MouseEvent, clip: TimelineClip) => {
     e.stopPropagation();
-    selectClip(clip.id);
+    if (e.ctrlKey || e.metaKey) {
+      if (e.button === 0) {
+        toggleClipSelection(clip.id);
+      }
+      return;
+    }
+    if (!selectedClipIds.includes(clip.id)) {
+      selectClip(clip.id);
+    }
+    if (e.button !== 0) return;
     const startX = e.clientX;
     const startY = e.clientY;
     const clipRect = e.currentTarget.getBoundingClientRect();
@@ -489,6 +655,12 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
 
   const handleTrackDrop = (e: React.DragEvent, track: TimelineTrack) => {
     e.preventDefault();
+    const effectType = e.dataTransfer.getData("application/x-cutline-effect");
+    if (effectType === "blur") {
+      const dropMs = clientXToMs(e.clientX);
+      addEffectClip("blur", 50, dropMs);
+      return;
+    }
     const assetId = e.dataTransfer.getData("application/x-cutline-asset");
     if (!assetId) return;
     const asset = project.assets.find((a) => a.id === assetId);
@@ -502,6 +674,139 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
     const dropMs = clientXToMs(e.clientX);
     addAssetToTimeline(asset, track.id, dropMs);
   };
+
+  const handleLibraryDropRef = useRef<
+    (detail: { payload: LibraryDragPayload; clientX: number; clientY: number }) => void
+  >(() => {});
+
+  handleLibraryDropRef.current = ({ payload, clientX, clientY }) => {
+    const els = document.elementsFromPoint(clientX, clientY);
+
+    if (payload.kind === "effect") {
+      const clipEl = els.find(
+        (el): el is HTMLElement =>
+          el instanceof HTMLElement &&
+          Boolean(el.dataset.dropClipId) &&
+          el.dataset.dropClipKind === "video"
+      );
+      if (clipEl?.dataset.dropClipId) {
+        updateClipProps(clipEl.dataset.dropClipId, { videoProps: { blur: 50 } });
+        selectClip(clipEl.dataset.dropClipId);
+        return;
+      }
+
+      const trackEl = els.find(
+        (el): el is HTMLElement => el instanceof HTMLElement && Boolean(el.dataset.dropTrackId)
+      );
+      if (trackEl) {
+        const dropMs = clientXToMs(clientX);
+        addEffectClip(payload.effectType, 50, dropMs);
+        return;
+      }
+
+      const dropzoneEl = els.find(
+        (el): el is HTMLElement =>
+          el instanceof HTMLElement && el.dataset.timelineDropzone === "true"
+      );
+      if (dropzoneEl) {
+        const dropMs = project.clips.length === 0 ? 0 : clientXToMs(clientX);
+        addEffectClip(payload.effectType, 50, dropMs);
+      }
+      return;
+    }
+
+    const asset = payload.asset;
+    const trackEl = els.find(
+      (el): el is HTMLElement => el instanceof HTMLElement && Boolean(el.dataset.dropTrackId)
+    );
+    if (trackEl?.dataset.dropTrackId) {
+      const trackKind = trackEl.dataset.dropTrackKind;
+      const isCompatible =
+        ((asset.kind === "video" || asset.kind === "image") && trackKind === "video") ||
+        (asset.kind === "audio" && trackKind === "audio");
+      const dropMs = clientXToMs(clientX);
+      addAssetToTimeline(asset, isCompatible ? trackEl.dataset.dropTrackId : undefined, dropMs);
+      return;
+    }
+
+    const dropzoneEl = els.find(
+      (el): el is HTMLElement =>
+        el instanceof HTMLElement && el.dataset.timelineDropzone === "true"
+    );
+    if (dropzoneEl) {
+      const dropMs = project.clips.length === 0 ? 0 : clientXToMs(clientX);
+      addAssetToTimeline(asset, undefined, dropMs);
+    }
+  };
+
+  useEffect(() => {
+    const onLibraryDrop = (ev: Event) => {
+      const customEv = ev as CustomEvent<{
+        payload: LibraryDragPayload;
+        clientX: number;
+        clientY: number;
+      }>;
+      if (customEv.detail) {
+        handleLibraryDropRef.current(customEv.detail);
+      }
+    };
+    window.addEventListener("cutline-library-drop", onLibraryDrop);
+    return () => window.removeEventListener("cutline-library-drop", onLibraryDrop);
+  }, []);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const closeMenu = (ev: MouseEvent) => {
+      if (contextMenuRef.current && contextMenuRef.current.contains(ev.target as Node)) {
+        return;
+      }
+      setContextMenu(null);
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setContextMenu(null);
+    };
+    window.addEventListener("mousedown", closeMenu);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", closeMenu);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [contextMenu]);
+
+  const openClipContextMenu = (e: React.MouseEvent, clip: TimelineClip) => {
+    if (
+      clip.kind !== "video" &&
+      clip.kind !== "audio" &&
+      clip.kind !== "effects" &&
+      clip.kind !== "captions"
+    ) {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    selectClip(clip.id);
+    const clipAsset = clip.assetId ? project.assets.find((a) => a.id === clip.assetId) : undefined;
+    const menuWidth = 248;
+    const menuHeight =
+      clip.kind === "audio" || clip.kind === "effects" || clip.kind === "captions"
+        ? 240
+        : clipAsset?.kind === "image"
+          ? 285
+          : 330;
+    const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuWidth - 8));
+    const y = Math.min(e.clientY, Math.max(8, window.innerHeight - menuHeight - 8));
+    setContextMenu({ clipId: clip.id, x, y });
+  };
+
+  const selectedClipAsset = useMemo(() => {
+    if (!selectedClip?.assetId) return null;
+    return project.assets.find((a) => a.id === selectedClip.assetId) ?? null;
+  }, [selectedClip, project.assets]);
+
+  const isSelectedVideo =
+    selectedClip?.kind === "video" && selectedClipAsset?.kind !== "image";
+  const isSelectedImage =
+    selectedClip?.kind === "video" && selectedClipAsset?.kind === "image";
 
   return (
     <section
@@ -542,9 +847,13 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
                 variant="ghost"
                 size="icon-sm"
                 aria-label="Delete selected clip"
-                disabled={!selectedClip}
+                disabled={selectedClipIds.length === 0 && !selectedClip}
                 className="text-destructive hover:text-destructive"
-                onClick={() => selectedClip && deleteClip(selectedClip.id)}
+                onClick={() =>
+                  selectedClipIds.length > 1
+                    ? deleteClips(selectedClipIds)
+                    : selectedClip && deleteClip(selectedClip.id)
+                }
               >
                 <Trash2Icon className="size-3.5" />
               </Button>
@@ -552,27 +861,66 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
             <TooltipContent>Delete clip</TooltipContent>
           </Tooltip>
 
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button variant="outline" size="sm" className="h-7 gap-1 px-2 text-xs">
-                <PlusIcon className="size-3" />
-                Audio Track
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start">
-              <DropdownMenuGroup>
-                <DropdownMenuItem onClick={() => addAudioTrack("voiceover")}>
-                  Voiceover Track
-                </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => addAudioTrack("music")}>
-                  Music Track
-                </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => addAudioTrack("sfx")}>
-                  Sound Effects (SFX) Track
-                </DropdownMenuItem>
-              </DropdownMenuGroup>
-            </DropdownMenuContent>
-          </DropdownMenu>
+          {(isSelectedVideo || isSelectedImage) && selectedClip && (
+            <>
+              <div className="mx-1 h-4 w-px bg-border" />
+
+              {isSelectedVideo && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      variant={selectedClip.videoProps?.reversed ? "secondary" : "ghost"}
+                      size="icon-sm"
+                      aria-label="Reverse video"
+                      disabled={reversingClipId === selectedClip.id}
+                      onClick={() => void reverseVideoClip(selectedClip.id)}
+                    >
+                      {reversingClipId === selectedClip.id ? (
+                        <Loader2Icon className="size-3.5 animate-spin" />
+                      ) : (
+                        <RotateCcwIcon className="size-3.5" />
+                      )}
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>Reverse</TooltipContent>
+                </Tooltip>
+              )}
+
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    aria-label="Crop clip"
+                    onClick={() => setCropOpen(true)}
+                  >
+                    <CropIcon className="size-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>Crop</TooltipContent>
+              </Tooltip>
+
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant={selectedClip.videoProps?.flipHorizontal ? "secondary" : "ghost"}
+                    size="icon-sm"
+                    aria-label="Flip horizontal"
+                    onClick={() =>
+                      updateClipProps(selectedClip.id, {
+                        videoProps: {
+                          flipHorizontal: !selectedClip.videoProps?.flipHorizontal,
+                        },
+                      })
+                    }
+                  >
+                    <FlipHorizontal2Icon className="size-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>Flip horizontal</TooltipContent>
+              </Tooltip>
+            </>
+          )}
         </div>
 
         {/* Right: Snap & Zoom */}
@@ -647,7 +995,17 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
         }}
         className="relative flex-1 overflow-auto bg-background/60"
       >
-        <div style={{ width: TRACK_HEADER_WIDTH + trackWidthPx }} className="relative min-h-full">
+        <div
+          style={{ width: TRACK_HEADER_WIDTH + trackWidthPx }}
+          onMouseDown={(e) => {
+            if (e.target !== e.currentTarget || e.button !== 0) return;
+            const scrollLeftEdge = scrollRef.current?.getBoundingClientRect().left ?? 0;
+            if (e.clientX > scrollLeftEdge + TRACK_HEADER_WIDTH) {
+              startMarqueeSelect(e);
+            }
+          }}
+          className="relative min-h-full"
+        >
           {/* Ruler row */}
           <div className="flex h-7">
             <div
@@ -680,9 +1038,15 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
           {/* Tracks or Empty Dropzone */}
           {project.clips.length === 0 ? (
             <div
+              data-timeline-dropzone="true"
               onDragOver={(e) => e.preventDefault()}
               onDrop={(e) => {
                 e.preventDefault();
+                const effectType = e.dataTransfer.getData("application/x-cutline-effect");
+                if (effectType === "blur") {
+                  addEffectClip("blur", 50, 0);
+                  return;
+                }
                 const assetId = e.dataTransfer.getData("application/x-cutline-asset");
                 if (!assetId) return;
                 const asset = project.assets.find((a) => a.id === assetId);
@@ -693,14 +1057,21 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
             >
               <div
                 style={{ marginLeft: TRACK_HEADER_WIDTH }}
-                className="flex h-12 w-full max-w-3xl items-center justify-center gap-2 rounded-lg border border-border/70 bg-muted/45 text-xs font-medium text-muted-foreground"
+                className={cn(
+                  "flex h-12 w-full max-w-3xl items-center justify-center gap-2 rounded-lg border border-border/70 bg-muted/45 text-xs font-medium text-muted-foreground transition-colors",
+                  libraryDrag && "border-primary/70 bg-primary/10 text-foreground"
+                )}
               >
                 <FilmIcon className="size-4 shrink-0" />
                 <span>Drag and drop media here</span>
               </div>
             </div>
           ) : (
-            <div ref={tracksContainerRef} className="relative flex flex-col">
+            <div
+              ref={tracksContainerRef}
+              data-timeline-dropzone="true"
+              className="relative flex flex-col"
+            >
               {project.tracks
                 .filter((track) => project.clips.some((c) => c.trackId === track.id))
                 .map((track) => {
@@ -725,6 +1096,8 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
               return (
                 <div
                   key={track.id}
+                  data-drop-track-id={track.id}
+                  data-drop-track-kind={track.kind}
                   ref={(el) => {
                     if (el) trackRowRefs.current.set(track.id, el);
                     else trackRowRefs.current.delete(track.id);
@@ -767,6 +1140,9 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
                       <div className="flex items-center gap-1.5 min-w-0">
                         {track.kind === "captions" && (
                           <CaptionsIcon className="size-3.5 shrink-0 text-caption-text" />
+                        )}
+                        {track.kind === "effects" && (
+                          <SparklesIcon className="size-3.5 shrink-0 text-primary" />
                         )}
                         {track.kind === "video" && (
                           <FilmIcon className="size-3.5 shrink-0 text-primary" />
@@ -831,28 +1207,14 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
                         </div>
                       )}
                     </div>
-
-                    {isAudio && (
-                      <div className="flex items-center gap-1.5">
-                        <Volume2Icon className="size-3 shrink-0 text-muted-foreground" />
-                        <Slider
-                          aria-label={`${track.name} volume`}
-                          min={0}
-                          max={200}
-                          step={1}
-                          value={[track.volume]}
-                          onValueChange={([v]) => updateTrack(track.id, { volume: v })}
-                        />
-                      </div>
-                    )}
                   </div>
 
                   {/* Track Lane */}
                   <div
                     style={{ width: trackWidthPx }}
-                    onClick={(e) => {
+                    onMouseDown={(e) => {
                       if (e.target === e.currentTarget) {
-                        selectClip(null);
+                        startMarqueeSelect(e);
                       }
                     }}
                     className="relative flex-1 py-1.5"
@@ -876,7 +1238,8 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
                         : clip.durationMs;
                       const leftPx = (displayStartMs / 1000) * zoomPxPerSec;
                       const widthPx = Math.max(24, (displayDurationMs / 1000) * zoomPxPerSec);
-                      const isSelected = clip.id === selectedClipId;
+                      const isSelected =
+                        selectedClipIds.includes(clip.id) || clip.id === selectedClipId;
                       const clipAsset = clip.assetId
                         ? project.assets.find((a) => a.id === clip.assetId)
                         : undefined;
@@ -886,17 +1249,28 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
                           clipAsset.thumbnailDataUrl ??
                           (isTauriRuntime() ? convertFileSrc(clipAsset.path) : clipAsset.path)
                         : null;
+                      const videoPosterSrc =
+                        !isImageClip && clip.thumbnails.length <= 1
+                          ? clip.thumbnails[0] ?? clipAsset?.thumbnailDataUrl ?? null
+                          : null;
                       const clipThumbs =
                         isImageClip && imageThumbSrc
                           ? Array.from(
                               { length: Math.max(1, Math.ceil(widthPx / 56)) },
                               () => imageThumbSrc
                             )
-                          : clip.thumbnails;
+                          : videoPosterSrc
+                            ? Array.from(
+                                { length: Math.max(1, Math.ceil(widthPx / 56)) },
+                                () => videoPosterSrc
+                              )
+                            : clip.thumbnails;
 
                       return (
                         <div
                           key={clip.id}
+                          data-drop-clip-id={clip.id}
+                          data-drop-clip-kind={clip.kind}
                           style={{
                             left: leftPx,
                             width: widthPx,
@@ -905,11 +1279,31 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
                               : undefined,
                           }}
                           onMouseDown={(e) => startClipDrag(e, clip)}
+                          onContextMenu={(e) => openClipContextMenu(e, clip)}
+                          onDragOver={(e) => {
+                            if (
+                              clip.kind === "video" &&
+                              e.dataTransfer.types.includes("application/x-cutline-effect")
+                            ) {
+                              e.preventDefault();
+                            }
+                          }}
+                          onDrop={(e) => {
+                            const effectType = e.dataTransfer.getData("application/x-cutline-effect");
+                            if (effectType === "blur" && clip.kind === "video") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              updateClipProps(clip.id, { videoProps: { blur: 50 } });
+                              selectClip(clip.id);
+                            }
+                          }}
                           className={cn(
                             "group absolute top-1.5 bottom-1.5 flex items-center overflow-hidden rounded-sm border text-xs transition-shadow cursor-grab active:cursor-grabbing",
                             dragState && !isDraggingThis && "transition-[left] duration-75",
                             clip.kind === "captions" &&
                               "border-amber-400/70 bg-caption-clip text-caption-text",
+                            clip.kind === "effects" &&
+                              "border-primary/60 bg-primary/15 text-foreground",
                             clip.kind === "video" &&
                               "border-blue-300 bg-video-clip text-foreground",
                             clip.kind === "audio" &&
@@ -935,21 +1329,56 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
 
                           {/* Audio waveform */}
                           {clip.kind === "audio" && (
-                            <WaveformBars peaks={clip.waveformPeaks} />
+                            <WaveformBars
+                              peaks={clip.waveformPeaks}
+                              widthPx={widthPx}
+                              sourceStartMs={clip.sourceStartMs}
+                              durationMs={displayDurationMs}
+                              sourceDurationMs={clip.sourceDurationMs}
+                              speed={clip.audioProps?.speed ?? 1}
+                            />
                           )}
 
                           {/* Clip label */}
                           <span
                             className={cn(
-                              "relative z-10 truncate px-2 text-[11px] font-medium",
+                              "relative z-10 flex items-center gap-1 truncate px-2 text-[11px] font-medium",
                               clip.kind === "video" &&
                                 "rounded-sm bg-card/85 px-1.5 py-0.5 ml-1 text-foreground"
                             )}
                           >
+                            {clip.kind === "effects" && (
+                              <SparklesIcon className="size-3 shrink-0 text-primary" />
+                            )}
                             {clip.kind === "captions"
                               ? clip.captionProps?.text || clip.name
-                              : clip.name}
+                              : clip.kind === "effects"
+                                ? `${clip.name} (${Math.round(clip.effectProps?.blur ?? 50)}%)`
+                                : clip.name}
                           </span>
+                          {clip.kind === "video" && (clip.videoProps?.blur ?? 0) > 0 && (
+                            <span className="relative z-10 ml-1 shrink-0 rounded-sm bg-primary/90 px-1.5 py-0.5 text-[10px] font-medium text-primary-foreground">
+                              Blur {Math.round(clip.videoProps?.blur ?? 0)}%
+                            </span>
+                          )}
+
+                          {/* Reverse progress overlay on clip */}
+                          {reverseProgress?.clipId === clip.id && (
+                            <div className="pointer-events-none absolute inset-0 z-15 flex flex-col justify-between bg-background/75 backdrop-blur-[1px]">
+                              <div className="flex flex-1 items-center justify-center gap-1.5 px-2 text-[11px] font-semibold text-foreground">
+                                <Loader2Icon className="size-3 shrink-0 animate-spin text-primary" />
+                                <span className="truncate tabular-timecode">
+                                  Reversing {Math.round(reverseProgress.percent)}%
+                                </span>
+                              </div>
+                              <div className="h-1 w-full bg-muted">
+                                <div
+                                  style={{ width: `${Math.round(reverseProgress.percent)}%` }}
+                                  className="h-full bg-primary transition-[width] duration-150"
+                                />
+                              </div>
+                            </div>
+                          )}
 
                           {/* Left trim handle */}
                           <div
@@ -995,6 +1424,221 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
           )}
         </div>
       </div>
+
+      {/* Custom Clip Context Menu (Video, Image, Audio, Effects, Captions) */}
+      {contextMenu &&
+        (() => {
+          const ctxClip = project.clips.find((c) => c.id === contextMenu.clipId);
+          if (
+            !ctxClip ||
+            (ctxClip.kind !== "video" &&
+              ctxClip.kind !== "audio" &&
+              ctxClip.kind !== "effects" &&
+              ctxClip.kind !== "captions")
+          ) {
+            return null;
+          }
+          const ctxAsset = ctxClip.assetId
+            ? project.assets.find((a) => a.id === ctxClip.assetId)
+            : undefined;
+          const nowMs = getCurrentTimeMs();
+          const canSplitCtx =
+            nowMs > ctxClip.startMs + 100 && nowMs < ctxClip.startMs + ctxClip.durationMs - 100;
+          const canSeparateAudio = Boolean(ctxAsset && ctxAsset.kind === "video" && ctxAsset.hasAudio);
+
+          const KeyCap = ({ children }: { children: React.ReactNode }) => (
+            <span className="rounded border border-border/80 bg-muted/60 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+              {children}
+            </span>
+          );
+
+          return (
+            <div
+              ref={contextMenuRef}
+              role="menu"
+              style={{ left: contextMenu.x, top: contextMenu.y }}
+              className="fixed z-50 w-62 rounded-xl border border-border bg-card p-1.5 text-foreground shadow-xl"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!canSplitCtx}
+                onClick={() => {
+                  splitClipAtPlayhead(ctxClip.id);
+                  setContextMenu(null);
+                }}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors hover:bg-muted disabled:opacity-40 cursor-pointer disabled:cursor-default"
+              >
+                <span className="flex items-center gap-2.5">
+                  <ScissorsIcon className="size-3.5" />
+                  <span>Split</span>
+                </span>
+                <span className="flex items-center gap-1">
+                  <KeyCap>Ctrl</KeyCap>
+                  <KeyCap>B</KeyCap>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  copyClip(ctxClip.id);
+                  setContextMenu(null);
+                }}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors hover:bg-muted cursor-pointer"
+              >
+                <span className="flex items-center gap-2.5">
+                  <CopyIcon className="size-3.5" />
+                  <span>Copy</span>
+                </span>
+                <span className="flex items-center gap-1">
+                  <KeyCap>Ctrl</KeyCap>
+                  <KeyCap>C</KeyCap>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  cutClip(ctxClip.id);
+                  setContextMenu(null);
+                }}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors hover:bg-muted cursor-pointer"
+              >
+                <span className="flex items-center gap-2.5">
+                  <ScissorsIcon className="size-3.5" />
+                  <span>Cut</span>
+                </span>
+                <span className="flex items-center gap-1">
+                  <KeyCap>Ctrl</KeyCap>
+                  <KeyCap>X</KeyCap>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!hasClipboardClip}
+                onClick={() => {
+                  pasteClip(ctxClip.startMs + ctxClip.durationMs);
+                  setContextMenu(null);
+                }}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors hover:bg-muted disabled:opacity-40 cursor-pointer disabled:cursor-default"
+              >
+                <span className="flex items-center gap-2.5">
+                  <ClipboardPasteIcon className="size-3.5" />
+                  <span>Paste</span>
+                </span>
+                <span className="flex items-center gap-1">
+                  <KeyCap>Ctrl</KeyCap>
+                  <KeyCap>V</KeyCap>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  duplicateClip(ctxClip.id);
+                  setContextMenu(null);
+                }}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors hover:bg-muted cursor-pointer"
+              >
+                <span className="flex items-center gap-2.5">
+                  <CopyPlusIcon className="size-3.5" />
+                  <span>Duplicate</span>
+                </span>
+                <span className="flex items-center gap-1">
+                  <KeyCap>Ctrl</KeyCap>
+                  <KeyCap>D</KeyCap>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  deleteClip(ctxClip.id);
+                  setContextMenu(null);
+                }}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium text-destructive transition-colors hover:bg-destructive/10 cursor-pointer"
+              >
+                <span className="flex items-center gap-2.5">
+                  <Trash2Icon className="size-3.5" />
+                  <span>Delete</span>
+                </span>
+                <KeyCap>Backspace</KeyCap>
+              </button>
+
+              {ctxClip.kind === "video" && (
+                <>
+                  <div className="my-1 h-px bg-border" />
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setContextMenu(null);
+                      void replaceClipMedia(ctxClip.id);
+                    }}
+                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors hover:bg-muted cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <RefreshCwIcon className="size-3.5" />
+                      <span>Replace</span>
+                    </span>
+                  </button>
+                </>
+              )}
+
+              {ctxClip.kind === "video" && ctxAsset?.kind !== "image" && (
+                <>
+                  <div className="my-1 h-px bg-border" />
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={!canSeparateAudio}
+                    onClick={() => {
+                      setContextMenu(null);
+                      void separateAudioFromClip(ctxClip.id);
+                    }}
+                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors hover:bg-muted disabled:opacity-40 cursor-pointer disabled:cursor-default"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <AudioLinesIcon className="size-3.5" />
+                      <span>Separate audio</span>
+                    </span>
+                    <span className="flex items-center gap-1">
+                      <KeyCap>Ctrl</KeyCap>
+                      <KeyCap>Shift</KeyCap>
+                      <KeyCap>S</KeyCap>
+                    </span>
+                  </button>
+                </>
+              )}
+            </div>
+          );
+        })()}
+      <CropDialog
+        open={cropOpen}
+        onOpenChange={setCropOpen}
+        clip={selectedClip}
+        asset={selectedClipAsset}
+      />
+      {marqueeRect && (
+        <div
+          style={{
+            left: marqueeRect.left,
+            top: marqueeRect.top,
+            width: marqueeRect.width,
+            height: marqueeRect.height,
+          }}
+          className="pointer-events-none fixed z-50 rounded-sm border border-primary bg-primary/15"
+        />
+      )}
     </section>
   );
 }

@@ -3,4 +3,13 @@
 export type EffectClipProps = {
   effectType: string;
   blur: number;
+  maskType?: string;
+  maskFeather?: number;
+  maskSize?: number;
+  maskWidth?: number;
+  maskHeight?: number;
+  maskPositionX?: number;
+  maskPositionY?: number;
+  maskRotation?: number;
+  maskInvert?: boolean;
 };

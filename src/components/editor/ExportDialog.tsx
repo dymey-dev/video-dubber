@@ -33,6 +33,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import { commands, isTauriRuntime, normalizeAppError } from "@/lib/commands";
 import { useEditor } from "@/store/editorStore";
 
@@ -65,6 +66,7 @@ export function ExportPopover({ children }: ExportPopoverProps) {
   const [quality, setQuality] = useState("medium");
   const [fps, setFps] = useState("30");
   const [format, setFormat] = useState("mp4");
+  const [burnCaptions, setBurnCaptions] = useState(true);
   const [isExporting, setIsExporting] = useState(false);
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [confirmQuitOpen, setConfirmQuitOpen] = useState(false);
@@ -164,6 +166,7 @@ export function ExportPopover({ children }: ExportPopoverProps) {
           fps: targetFps,
           format: targetFormat,
           quality,
+          burnCaptions,
         },
       });
 
@@ -495,6 +498,24 @@ export function ExportPopover({ children }: ExportPopoverProps) {
                   </SelectGroup>
                 </SelectContent>
               </Select>
+            </div>
+
+            {/* Burn captions / subtitles */}
+            <div className="flex items-center justify-between gap-3 rounded-lg bg-muted/50 px-3 py-2">
+              <div className="flex flex-col">
+                <Label htmlFor="export-burn-captions" className="text-xs font-medium cursor-pointer">
+                  Burn captions / subtitles
+                </Label>
+                <span className="text-[10px] text-muted-foreground">
+                  Turn off if captions are only for TTS audio
+                </span>
+              </div>
+              <Switch
+                id="export-burn-captions"
+                checked={burnCaptions}
+                onCheckedChange={setBurnCaptions}
+                disabled={isExporting}
+              />
             </div>
 
             {submitMessage && (

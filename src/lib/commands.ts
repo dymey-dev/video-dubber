@@ -18,6 +18,8 @@ import type { ProjectDocument } from "@/bindings/ProjectDocument";
 import type { SaveProjectRequest } from "@/bindings/SaveProjectRequest";
 import type { SynthesizeSpeechRequest } from "@/bindings/SynthesizeSpeechRequest";
 import type { SynthesizeSpeechResponse } from "@/bindings/SynthesizeSpeechResponse";
+import type { TranscribeTrackRequest } from "@/bindings/TranscribeTrackRequest";
+import type { TranscribeTrackResponse } from "@/bindings/TranscribeTrackResponse";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -148,6 +150,10 @@ export const commands = {
 
   async synthesizeSpeech(request: SynthesizeSpeechRequest): Promise<SynthesizeSpeechResponse> {
     return invokeTyped<SynthesizeSpeechResponse>("synthesize_speech", { request });
+  },
+
+  async transcribeTrack(request: TranscribeTrackRequest): Promise<TranscribeTrackResponse> {
+    return invokeTyped<TranscribeTrackResponse>("transcribe_track", { request });
   },
 
   async getExportStatus(): Promise<ExportStatusResponse> {

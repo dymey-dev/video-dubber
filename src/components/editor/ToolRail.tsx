@@ -3,6 +3,7 @@ import {
   CaptionsIcon,
   FilmIcon,
   MusicIcon,
+  ScrollTextIcon,
   SparklesIcon,
   TypeIcon,
 } from "lucide-react";
@@ -15,6 +16,7 @@ const TOOLS: { id: ToolTab; label: string; icon: React.ComponentType<{ className
   { id: "text", label: "Text", icon: TypeIcon },
   { id: "captions", label: "Captions", icon: CaptionsIcon },
   { id: "effects", label: "Effects", icon: SparklesIcon },
+  { id: "transcript", label: "Transcript", icon: ScrollTextIcon },
 ];
 
 interface ToolRailProps {
@@ -42,7 +44,7 @@ export function ToolRail({ onSelectTool }: ToolRailProps) {
               onSelectTool?.(tool.id);
             }}
             className={cn(
-              "flex w-13 flex-col items-center justify-center gap-1 rounded-md py-2 text-[11px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer",
+              "flex w-14 flex-col items-center justify-center gap-1 rounded-md py-2 text-[10px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer",
               isActive
                 ? "bg-accent text-accent-foreground ring-1 ring-ring/40"
                 : "text-muted-foreground hover:bg-muted hover:text-foreground"

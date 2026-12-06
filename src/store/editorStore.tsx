@@ -21,6 +21,8 @@ import type { ProjectDocument } from "@/bindings/ProjectDocument";
 import type { TimelineClip } from "@/bindings/TimelineClip";
 import type { TimelineTrack } from "@/bindings/TimelineTrack";
 import type { TrackKind } from "@/bindings/TrackKind";
+import type { TranscriptClipInput } from "@/bindings/TranscriptClipInput";
+import type { TranscriptSegment } from "@/bindings/TranscriptSegment";
 import type { VideoClipProps } from "@/bindings/VideoClipProps";
 import {
   commands,
@@ -31,7 +33,7 @@ import {
 import { createDefaultCaptionProps } from "@/lib/captionPresets";
 import { clamp } from "@/lib/timecode";
 
-export type ToolTab = "media" | "audio" | "text" | "captions" | "effects";
+export type ToolTab = "media" | "audio" | "text" | "captions" | "effects" | "transcript";
 
 export type ClipLayerDropTarget =
   | { mode: "existing"; trackId: string }
@@ -451,6 +453,7 @@ interface EditorContextValue {
   libraryDrag: LibraryDragState | null;
   startLibraryDrag: (payload: LibraryDragPayload, startX: number, startY: number) => void;
   importCaptionFile: () => Promise<void>;
+  importCaptionsFromText: (rawText: string) => Promise<boolean>;
   generateCaptionTts: (
     clipIds: string[],
     voiceShortName: string,
@@ -460,6 +463,14 @@ interface EditorContextValue {
   ) => Promise<void>;
   ttsGenerating: boolean;
   ttsProgress: { completed: number; total: number } | null;
+  transcriptSegments: TranscriptSegment[];
+  transcriptLanguage: string | null;
+  isTranscribing: boolean;
+  transcriptProgress: { percent: number; message: string } | null;
+  transcribeTrack: (trackId: string, language: string | null, modelSize?: string) => Promise<void>;
+  updateTranscriptSegment: (segmentId: string, text: string) => void;
+  deleteTranscriptSegment: (segmentId: string) => void;
+  addTranscriptToCaptions: (replaceExisting?: boolean) => void;
   addAudioTrack: (role: AudioTrackRole) => void;
   moveClip: (
     clipId: string,
@@ -472,6 +483,7 @@ interface EditorContextValue {
   splitClipAtPlayhead: (clipId: string) => void;
   deleteClip: (clipId: string) => void;
   deleteClips: (clipIds: string[]) => void;
+  deleteAssets: (assetIds: string[]) => void;
   hasClipboardClip: boolean;
   copyClip: (clipId: string) => void;
   cutClip: (clipId: string) => void;
@@ -551,7 +563,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
   }, []);
   const [clipboardClip, setClipboardClip] = useState<TimelineClip | null>(null);
   const [activeTool, setActiveTool] = useState<ToolTab>("media");
-  const [zoomPxPerSec, setZoomPxPerSecState] = useState<number>(60);
+  const [zoomPxPerSec, setZoomPxPerSecState] = useState<number>(15);
   const [snapEnabled, setSnapEnabled] = useState<boolean>(true);
   const [isImporting, setIsImporting] = useState<boolean>(false);
   const [reversingClipId, setReversingClipId] = useState<string | null>(null);
@@ -581,6 +593,13 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     >
   >(new Map());
   const [ttsGenerating, setTtsGenerating] = useState<boolean>(false);
+  const [transcriptSegments, setTranscriptSegments] = useState<TranscriptSegment[]>([]);
+  const [transcriptLanguage, setTranscriptLanguage] = useState<string | null>(null);
+  const [isTranscribing, setIsTranscribing] = useState<boolean>(false);
+  const [transcriptProgress, setTranscriptProgress] = useState<{
+    percent: number;
+    message: string;
+  } | null>(null);
   const [ttsProgress, setTtsProgress] = useState<{ completed: number; total: number } | null>(null);
   const [errorBanner, setErrorBanner] = useState<AppError | null>(null);
   const [voiceProfiles, setVoiceProfiles] = useState<VoiceProfile[]>(() => loadVoiceProfiles());
@@ -1246,6 +1265,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
             ...createDefaultCaptionProps(cleanedText),
             voiceProfileId: matchedProfile?.id ?? null,
           },
+          effectProps: null,
           thumbnails: [],
           waveformPeaks: [],
         };
@@ -1263,6 +1283,297 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
       setErrorBanner(normalizeAppError(err));
     }
   }, [commitProject]);
+
+  const importCaptionsFromText = useCallback(async (rawText: string): Promise<boolean> => {
+    try {
+      const clipText = rawText.trim();
+      if (!clipText) {
+        setErrorBanner({
+          code: "validationError",
+          message: "Caption text is empty. Paste .srt, .vtt, or plain text first.",
+          details: null,
+        });
+        return false;
+      }
+
+      const track = projectRef.current.tracks.find((t) => t.kind === "captions");
+      if (!track) return false;
+
+      const parseTimestampMs = (raw: string): number | null => {
+        const clean = raw.trim().replace(",", ".");
+        const parts = clean.split(":");
+        if (parts.length === 3) {
+          const h = Number(parts[0]);
+          const m = Number(parts[1]);
+          const s = Number(parts[2]);
+          if (Number.isFinite(h) && Number.isFinite(m) && Number.isFinite(s)) {
+            return Math.round((h * 3600 + m * 60 + s) * 1000);
+          }
+        } else if (parts.length === 2) {
+          const m = Number(parts[0]);
+          const s = Number(parts[1]);
+          if (Number.isFinite(m) && Number.isFinite(s)) {
+            return Math.round((m * 60 + s) * 1000);
+          }
+        }
+        return null;
+      };
+
+      const cues: { startMs: number; durationMs: number; text: string }[] = [];
+      const blocks = clipText.replace(/\r\n/g, "\n").split(/\n{2,}/);
+      const timeArrowRe =
+        /(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\s*-->\s*(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)/;
+
+      if (timeArrowRe.test(clipText)) {
+        for (const block of blocks) {
+          const lines = block
+            .split("\n")
+            .map((l) => l.trim())
+            .filter(Boolean);
+          const timeIdx = lines.findIndex((l) => timeArrowRe.test(l));
+          if (timeIdx === -1) continue;
+          const m = lines[timeIdx].match(timeArrowRe);
+          if (!m) continue;
+          const startMs = parseTimestampMs(m[1]);
+          const endMs = parseTimestampMs(m[2]);
+          if (startMs === null || endMs === null) continue;
+          const body = lines
+            .slice(timeIdx + 1)
+            .join(" ")
+            .replace(/<[^>]+>/g, "")
+            .trim();
+          if (!body) continue;
+          cues.push({
+            startMs: Math.max(0, startMs),
+            durationMs: Math.max(200, endMs - startMs),
+            text: body,
+          });
+        }
+      } else {
+        const lines = clipText
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        let cursorMs = Math.max(0, Math.round(currentTimeRef.current));
+        for (const line of lines) {
+          cues.push({
+            startMs: cursorMs,
+            durationMs: 3000,
+            text: line,
+          });
+          cursorMs += 3000;
+        }
+      }
+
+      if (cues.length === 0) {
+        setErrorBanner({
+          code: "validationError",
+          message: "No valid caption lines found in clipboard.",
+          details: null,
+        });
+        return false;
+      }
+
+      const hasGenderTags = cues.some((cue) => detectCaptionGenderTag(cue.text) !== null);
+      let voiceGenderMap: Map<string, string> | undefined;
+      if (
+        hasGenderTags &&
+        isTauriRuntime() &&
+        voiceProfilesRef.current.some((p) => !p.gender)
+      ) {
+        try {
+          const voicesRes = await commands.listTtsVoices();
+          voiceGenderMap = new Map(voicesRes.voices.map((v) => [v.shortName, v.gender]));
+        } catch {
+          // Fall back to local profile metadata and name heuristics
+        }
+      }
+
+      const newClips: TimelineClip[] = cues.map((cue) => {
+        const genderTag = detectCaptionGenderTag(cue.text);
+        const matchedProfile = genderTag
+          ? findVoiceProfileForGender(voiceProfilesRef.current, genderTag, voiceGenderMap)
+          : undefined;
+        const cleanedText = cue.text
+          .replace(/\[(male|female)\]\s*/gi, "")
+          .replace(/\s+/g, " ")
+          .trim();
+        return {
+          id: crypto.randomUUID(),
+          trackId: track.id,
+          assetId: null,
+          kind: "captions",
+          name: cleanedText.slice(0, 40) || "Caption",
+          startMs: cue.startMs,
+          durationMs: cue.durationMs,
+          sourceStartMs: 0,
+          sourceDurationMs: cue.durationMs,
+          videoProps: null,
+          audioProps: null,
+          captionProps: {
+            ...createDefaultCaptionProps(cleanedText),
+            voiceProfileId: matchedProfile?.id ?? null,
+          },
+          effectProps: null,
+          thumbnails: [],
+          waveformPeaks: [],
+        };
+      });
+
+      commitProject((prev) => ({
+        ...prev,
+        clips: [...prev.clips, ...newClips],
+      }));
+      setSelectedClipId(newClips[0].id);
+      setErrorBanner(null);
+      return true;
+    } catch (err) {
+      setErrorBanner(normalizeAppError(err));
+      return false;
+    }
+  }, [commitProject]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | undefined;
+    listen<{ percent: number; message: string }>("transcript-progress", (ev) => {
+      setTranscriptProgress({
+        percent: ev.payload.percent,
+        message: ev.payload.message,
+      });
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
+  const transcribeTrack = useCallback(
+    async (trackId: string, language: string | null, modelSize = "large-v3") => {
+      const current = projectRef.current;
+      const track = current.tracks.find((t) => t.id === trackId);
+      if (!track) {
+        setErrorBanner({
+          code: "validationError",
+          message: "Selected track not found.",
+          details: null,
+        });
+        return;
+      }
+
+      const assetMap = new Map(current.assets.map((a) => [a.id, a]));
+      const trackClips = current.clips
+        .filter((c) => {
+          if (c.trackId !== trackId || !c.assetId) return false;
+          const vol = c.audioProps?.volume ?? 100;
+          return vol > 0;
+        })
+        .sort((a, b) => a.startMs - b.startMs);
+
+      const inputs: TranscriptClipInput[] = [];
+      for (const clip of trackClips) {
+        const asset = clip.assetId ? assetMap.get(clip.assetId) : undefined;
+        if (!asset || asset.kind === "image") continue;
+        inputs.push({
+          clipId: clip.id,
+          path: asset.path,
+          startMs: clip.startMs,
+          durationMs: clip.durationMs,
+          sourceStartMs: clip.sourceStartMs,
+          sourceDurationMs: clip.sourceDurationMs,
+          speed: clip.audioProps?.speed ?? 1,
+        });
+      }
+
+      if (inputs.length === 0) {
+        setErrorBanner({
+          code: "validationError",
+          message: "No video or audio clips with sound found on the selected track.",
+          details: null,
+        });
+        return;
+      }
+
+      setIsTranscribing(true);
+      setTranscriptProgress({ percent: 0, message: "Starting Faster-Whisper..." });
+      setErrorBanner(null);
+
+      try {
+        const res = await commands.transcribeTrack({
+          clips: inputs,
+          language: language && language !== "auto" ? language : null,
+          modelSize,
+        });
+        setTranscriptSegments(res.segments);
+        setTranscriptLanguage(res.language);
+      } catch (err) {
+        setErrorBanner(normalizeAppError(err));
+      } finally {
+        setIsTranscribing(false);
+        setTranscriptProgress(null);
+      }
+    },
+    []
+  );
+
+  const updateTranscriptSegment = useCallback((segmentId: string, text: string) => {
+    setTranscriptSegments((prev) =>
+      prev.map((seg) => (seg.id === segmentId ? { ...seg, text } : seg))
+    );
+  }, []);
+
+  const deleteTranscriptSegment = useCallback((segmentId: string) => {
+    setTranscriptSegments((prev) => prev.filter((seg) => seg.id !== segmentId));
+  }, []);
+
+  const addTranscriptToCaptions = useCallback(
+    (replaceExisting = false) => {
+      if (transcriptSegments.length === 0) return;
+      const track = projectRef.current.tracks.find((t) => t.kind === "captions");
+      if (!track) return;
+
+      const newClips: TimelineClip[] = transcriptSegments
+        .filter((seg) => seg.text.trim().length > 0)
+        .map((seg) => {
+          const clean = seg.text.trim();
+          const durMs = Math.max(120, seg.endMs - seg.startMs);
+          return {
+            id: crypto.randomUUID(),
+            trackId: track.id,
+            assetId: null,
+            kind: "captions",
+            name: clean.slice(0, 40) || "Caption",
+            startMs: seg.startMs,
+            durationMs: durMs,
+            sourceStartMs: 0,
+            sourceDurationMs: durMs,
+            videoProps: null,
+            audioProps: null,
+            captionProps: createDefaultCaptionProps(clean),
+            effectProps: null,
+            thumbnails: [],
+            waveformPeaks: [],
+          };
+        });
+
+      if (newClips.length === 0) return;
+      commitProject((prev) => ({
+        ...prev,
+        clips: replaceExisting
+          ? [
+              ...prev.clips.filter((c) => !(c.kind === "captions" && !c.captionProps?.isText)),
+              ...newClips,
+            ]
+          : [...prev.clips, ...newClips],
+      }));
+      setSelectedClipId(newClips[0].id);
+      setErrorBanner(null);
+    },
+    [commitProject, setSelectedClipId, transcriptSegments]
+  );
 
   const generateCaptionTts = useCallback(
     async (
@@ -1613,6 +1924,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
           const rounded = Math.max(0, Math.round(newBoundaryMs));
           const isExtendable =
             c.kind === "captions" ||
+            c.kind === "effects" ||
             prev.assets.find((a) => a.id === c.assetId)?.kind === "image";
 
           if (edge === "left") {
@@ -1748,6 +2060,42 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
         );
         return next;
       });
+    },
+    [commitProject]
+  );
+
+  const deleteAssets = useCallback(
+    (assetIds: string[]) => {
+      if (assetIds.length === 0) return;
+      const toDelete = new Set(assetIds);
+      const removedClipIds = new Set(
+        projectRef.current.clips
+          .filter((c) => c.assetId && toDelete.has(c.assetId))
+          .map((c) => c.id)
+      );
+      commitProject((prev) => {
+        const nextAssets = prev.assets.filter((a) => !toDelete.has(a.id));
+        const filteredClips = prev.clips.filter(
+          (c) => !(c.assetId && toDelete.has(c.assetId))
+        );
+        const finalTracks = pruneEmptyExtraTracks(prev.tracks, filteredClips);
+        const nextClips = compactMagneticVideoTrack(filteredClips, finalTracks);
+        return {
+          ...prev,
+          assets: nextAssets,
+          tracks: finalTracks,
+          clips: nextClips,
+        };
+      });
+      if (removedClipIds.size > 0) {
+        setSelectedClipIds((prev) => {
+          const next = prev.filter((id) => !removedClipIds.has(id));
+          setSelectedClipIdState((curr) =>
+            curr && removedClipIds.has(curr) ? (next[next.length - 1] ?? null) : curr
+          );
+          return next;
+        });
+      }
     },
     [commitProject]
   );
@@ -2579,15 +2927,25 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     libraryDrag,
     startLibraryDrag,
     importCaptionFile,
+    importCaptionsFromText,
     generateCaptionTts,
     ttsGenerating,
     ttsProgress,
+    transcriptSegments,
+    transcriptLanguage,
+    isTranscribing,
+    transcriptProgress,
+    transcribeTrack,
+    updateTranscriptSegment,
+    deleteTranscriptSegment,
+    addTranscriptToCaptions,
     addAudioTrack,
     moveClip,
     trimClip,
     splitClipAtPlayhead,
     deleteClip,
     deleteClips,
+    deleteAssets,
     hasClipboardClip: clipboardClip !== null,
     copyClip,
     cutClip,

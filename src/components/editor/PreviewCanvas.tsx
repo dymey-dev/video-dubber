@@ -14,6 +14,7 @@ import {
   Trash2Icon,
 } from "lucide-react";
 import type { AspectRatio } from "@/bindings/AspectRatio";
+import type { EffectClipProps } from "@/bindings/EffectClipProps";
 import type { VideoClipProps } from "@/bindings/VideoClipProps";
 import { Button } from "@/components/ui/button";
 import {
@@ -38,8 +39,63 @@ const ASPECT_RATIOS: { value: AspectRatio; label: string; ratio: number }[] = [
   { value: "4:3", label: "4:3", ratio: 4 / 3 },
 ];
 
+type MaskProps = {
+  maskType?: string;
+  maskFeather?: number;
+  maskSize?: number;
+  maskWidth?: number;
+  maskHeight?: number;
+  maskPositionX?: number;
+  maskPositionY?: number;
+  maskRotation?: number;
+  maskInvert?: boolean;
+};
+
+function getMaskBoundingBox(
+  mp: MaskProps | null | undefined,
+  w: number,
+  h: number
+): { cx: number; cy: number; boxW: number; boxH: number; rot: number } {
+  const maskType = mp?.maskType ?? "none";
+  const s = clamp((mp?.maskSize ?? 100) / 100, 0.1, 3.0);
+  const minSide = Math.min(w, h);
+
+  let boxW = w;
+  let boxH = h;
+  if (mp?.maskWidth != null && mp?.maskHeight != null) {
+    boxW = clamp((mp.maskWidth / 100) * w, 12, w * 2);
+    boxH = clamp((mp.maskHeight / 100) * h, 12, h * 2);
+  } else if (maskType === "horizontal") {
+    boxW = w;
+    boxH = h * 0.5 * s;
+  } else if (maskType === "mirror") {
+    boxW = w;
+    boxH = h * 0.36 * s;
+  } else if (maskType === "circle") {
+    boxW = minSide * 0.84 * s;
+    boxH = minSide * 0.84 * s;
+  } else if (maskType === "rectangle") {
+    boxW = w * 0.76 * s;
+    boxH = h * 0.76 * s;
+  } else if (maskType === "heart") {
+    boxW = minSide * 0.912 * s;
+    boxH = minSide * 0.684 * s;
+  } else if (maskType === "stars") {
+    boxW = minSide * 0.88 * s;
+    boxH = minSide * 0.88 * s;
+  }
+
+  return {
+    cx: w / 2 + (mp?.maskPositionX ?? 0),
+    cy: h / 2 + (mp?.maskPositionY ?? 0),
+    boxW,
+    boxH,
+    rot: mp?.maskRotation ?? 0,
+  };
+}
+
 function buildVideoMaskCss(
-  vp: VideoClipProps | null | undefined,
+  vp: MaskProps | null | undefined,
   w: number,
   h: number
 ): React.CSSProperties {
@@ -59,32 +115,45 @@ function buildVideoMaskCss(
   const cx = w / 2;
   const cy = h / 2;
   const transform = `translate(${px} ${py}) rotate(${rot} ${cx} ${cy})`;
+  const hasCustomBox = vp?.maskWidth != null && vp?.maskHeight != null;
+  const customW = hasCustomBox ? clamp(((vp?.maskWidth ?? 100) / 100) * w, 8, w * 2) : null;
+  const customH = hasCustomBox ? clamp(((vp?.maskHeight ?? 100) / 100) * h, 8, h * 2) : null;
 
   let shape = "";
   if (maskType === "horizontal") {
-    const bandH = h * 0.5 * s;
-    shape = `<rect x="${-w}" y="${cy - bandH}" width="${w * 3}" height="${bandH}" fill="${fg}" />`;
+    const bw = customW ?? w * 3;
+    const bh = customH ?? h * 0.5 * s;
+    const bx = customW != null ? cx - bw / 2 : -w;
+    const by = customH != null ? cy - bh / 2 : cy - bh;
+    shape = `<rect x="${bx}" y="${by}" width="${bw}" height="${bh}" fill="${fg}" />`;
   } else if (maskType === "mirror") {
-    const bandH = h * 0.36 * s;
-    shape = `<rect x="${-w}" y="${cy - bandH / 2}" width="${w * 3}" height="${bandH}" fill="${fg}" />`;
+    const bw = customW ?? w * 3;
+    const bh = customH ?? h * 0.36 * s;
+    const bx = customW != null ? cx - bw / 2 : -w;
+    shape = `<rect x="${bx}" y="${cy - bh / 2}" width="${bw}" height="${bh}" fill="${fg}" />`;
   } else if (maskType === "circle") {
-    const r = minSide * 0.42 * s;
-    shape = `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${fg}" />`;
+    const rx = customW != null ? customW / 2 : minSide * 0.42 * s;
+    const ry = customH != null ? customH / 2 : minSide * 0.42 * s;
+    shape = `<ellipse cx="${cx}" cy="${cy}" rx="${rx}" ry="${ry}" fill="${fg}" />`;
   } else if (maskType === "rectangle") {
-    const rw = w * 0.76 * s;
-    const rh = h * 0.76 * s;
+    const rw = customW ?? w * 0.76 * s;
+    const rh = customH ?? h * 0.76 * s;
     shape = `<rect x="${cx - rw / 2}" y="${cy - rh / 2}" width="${rw}" height="${rh}" rx="4" fill="${fg}" />`;
   } else if (maskType === "heart") {
-    const hs = (minSide * 0.038 * s);
-    shape = `<path d="M0 10 C0 10 -12 2 -12 -5 A6.5 6.5 0 0 1 0 -8 A6.5 6.5 0 0 1 12 -5 C12 2 0 10 0 10 Z" transform="translate(${cx} ${cy}) scale(${hs})" fill="${fg}" />`;
+    const hsX = customW != null ? customW / 24 : minSide * 0.038 * s;
+    const hsY = customH != null ? customH / 18 : minSide * 0.038 * s;
+    shape = `<path d="M0 10 C0 10 -12 2 -12 -5 A6.5 6.5 0 0 1 0 -8 A6.5 6.5 0 0 1 12 -5 C12 2 0 10 0 10 Z" transform="translate(${cx} ${cy}) scale(${hsX} ${hsY})" fill="${fg}" />`;
   } else if (maskType === "stars") {
-    const outerR = minSide * 0.44 * s;
-    const innerR = minSide * 0.19 * s;
+    const outerRx = customW != null ? customW / 2 : minSide * 0.44 * s;
+    const outerRy = customH != null ? customH / 2 : minSide * 0.44 * s;
+    const innerRx = outerRx * (0.19 / 0.44);
+    const innerRy = outerRy * (0.19 / 0.44);
     const pts: string[] = [];
     for (let i = 0; i < 10; i++) {
-      const r = i % 2 === 0 ? outerR : innerR;
+      const rx = i % 2 === 0 ? outerRx : innerRx;
+      const ry = i % 2 === 0 ? outerRy : innerRy;
       const angle = (-90 + i * 36) * (Math.PI / 180);
-      pts.push(`${(cx + r * Math.cos(angle)).toFixed(1)},${(cy + r * Math.sin(angle)).toFixed(1)}`);
+      pts.push(`${(cx + rx * Math.cos(angle)).toFixed(1)},${(cy + ry * Math.sin(angle)).toFixed(1)}`);
     }
     shape = `<polygon points="${pts.join(" ")}" fill="${fg}" />`;
   }
@@ -714,15 +783,149 @@ export function PreviewCanvas() {
                 const blurPx = (clamp(ep.blur, 0, 100) / 100) * 22 * (stageShort / 720);
                 if (blurPx <= 0.05) return null;
                 const blurCss = `blur(${blurPx.toFixed(1)}px)`;
+                const maskCss = buildVideoMaskCss(ep, stageSize.width, stageSize.height);
+                const isEffSelected = selectedClipId === effClip.id;
+                const box =
+                  isEffSelected && stageSize.width > 0 && stageSize.height > 0
+                    ? getMaskBoundingBox(ep, stageSize.width, stageSize.height)
+                    : null;
+
+                const startBoxDrag = (
+                  e: React.PointerEvent,
+                  mode: "move" | "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w"
+                ) => {
+                  e.stopPropagation();
+                  e.preventDefault();
+                  const startClientX = e.clientX;
+                  const startClientY = e.clientY;
+                  const initBox = getMaskBoundingBox(ep, stageSize.width, stageSize.height);
+                  const rad = (initBox.rot * Math.PI) / 180;
+                  const cosR = Math.cos(rad);
+                  const sinR = Math.sin(rad);
+                  const initPosX = ep.maskPositionX ?? 0;
+                  const initPosY = ep.maskPositionY ?? 0;
+                  const nextMaskType =
+                    mode !== "move" && (!ep.maskType || ep.maskType === "none")
+                      ? "rectangle"
+                      : ep.maskType;
+
+                  const computePatch = (clientX: number, clientY: number): Partial<EffectClipProps> => {
+                    const rawDx = clientX - startClientX;
+                    const rawDy = clientY - startClientY;
+                    if (mode === "move") {
+                      return {
+                        maskPositionX: Math.round(initPosX + rawDx),
+                        maskPositionY: Math.round(initPosY + rawDy),
+                      };
+                    }
+
+                    // Project pointer delta into the rotated mask's local axes
+                    const localDx = rawDx * cosR + rawDy * sinR;
+                    const localDy = -rawDx * sinR + rawDy * cosR;
+                    const hasLeft = mode.includes("w");
+                    const hasRight = mode.includes("e");
+                    const hasTop = mode.includes("n");
+                    const hasBottom = mode.includes("s");
+
+                    let dLeft = hasLeft ? localDx : 0;
+                    let dRight = hasRight ? localDx : 0;
+                    let dTop = hasTop ? localDy : 0;
+                    let dBottom = hasBottom ? localDy : 0;
+
+                    const minPx = 20;
+                    if (initBox.boxW + dRight - dLeft < minPx) {
+                      if (hasLeft) dLeft = initBox.boxW + dRight - minPx;
+                      else dRight = minPx - initBox.boxW + dLeft;
+                    }
+                    if (initBox.boxH + dBottom - dTop < minPx) {
+                      if (hasTop) dTop = initBox.boxH + dBottom - minPx;
+                      else dBottom = minPx - initBox.boxH + dTop;
+                    }
+
+                    const newW = clamp(initBox.boxW + dRight - dLeft, minPx, stageSize.width * 2);
+                    const newH = clamp(initBox.boxH + dBottom - dTop, minPx, stageSize.height * 2);
+                    const localCenterShiftX = (dLeft + dRight) / 2;
+                    const localCenterShiftY = (dTop + dBottom) / 2;
+                    const worldShiftX = localCenterShiftX * cosR - localCenterShiftY * sinR;
+                    const worldShiftY = localCenterShiftX * sinR + localCenterShiftY * cosR;
+
+                    return {
+                      ...(nextMaskType ? { maskType: nextMaskType } : {}),
+                      maskWidth: Number(((newW / stageSize.width) * 100).toFixed(1)),
+                      maskHeight: Number(((newH / stageSize.height) * 100).toFixed(1)),
+                      maskPositionX: Math.round(initPosX + worldShiftX),
+                      maskPositionY: Math.round(initPosY + worldShiftY),
+                    };
+                  };
+
+                  const onMove = (ev: PointerEvent) => {
+                    updateClipProps(
+                      effClip.id,
+                      { effectProps: computePatch(ev.clientX, ev.clientY) },
+                      false
+                    );
+                  };
+                  const onUp = (ev: PointerEvent) => {
+                    window.removeEventListener("pointermove", onMove);
+                    window.removeEventListener("pointerup", onUp);
+                    updateClipProps(
+                      effClip.id,
+                      { effectProps: computePatch(ev.clientX, ev.clientY) },
+                      true
+                    );
+                  };
+                  window.addEventListener("pointermove", onMove);
+                  window.addEventListener("pointerup", onUp);
+                };
+
+                const HANDLES: {
+                  id: "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
+                  posClass: string;
+                  cursor: string;
+                }[] = [
+                  { id: "nw", posClass: "-left-1.5 -top-1.5", cursor: "nwse-resize" },
+                  { id: "n", posClass: "left-1/2 -top-1.5 -translate-x-1/2", cursor: "ns-resize" },
+                  { id: "ne", posClass: "-right-1.5 -top-1.5", cursor: "nesw-resize" },
+                  { id: "e", posClass: "-right-1.5 top-1/2 -translate-y-1/2", cursor: "ew-resize" },
+                  { id: "se", posClass: "-right-1.5 -bottom-1.5", cursor: "nwse-resize" },
+                  { id: "s", posClass: "left-1/2 -bottom-1.5 -translate-x-1/2", cursor: "ns-resize" },
+                  { id: "sw", posClass: "-left-1.5 -bottom-1.5", cursor: "nesw-resize" },
+                  { id: "w", posClass: "-left-1.5 top-1/2 -translate-y-1/2", cursor: "ew-resize" },
+                ];
+
                 return (
-                  <div
-                    key={effClip.id}
-                    style={{
-                      backdropFilter: blurCss,
-                      WebkitBackdropFilter: blurCss,
-                    }}
-                    className="pointer-events-none absolute inset-0"
-                  />
+                  <div key={effClip.id} className="pointer-events-none absolute inset-0">
+                    <div
+                      style={{
+                        backdropFilter: blurCss,
+                        WebkitBackdropFilter: blurCss,
+                        ...maskCss,
+                      }}
+                      className="pointer-events-none absolute inset-0"
+                    />
+                    {box && (
+                      <div
+                        onPointerDown={(e) => startBoxDrag(e, "move")}
+                        style={{
+                          left: box.cx - box.boxW / 2,
+                          top: box.cy - box.boxH / 2,
+                          width: box.boxW,
+                          height: box.boxH,
+                          transform: box.rot ? `rotate(${box.rot}deg)` : undefined,
+                        }}
+                        className="pointer-events-auto absolute border border-primary/90 bg-transparent cursor-move"
+                      >
+                        {HANDLES.map((h) => (
+                          <div
+                            key={h.id}
+                            onPointerDown={(e) => startBoxDrag(e, h.id)}
+                            style={{ cursor: h.cursor }}
+                            className={`absolute size-2.5 rounded-xs border border-primary bg-background shadow-xs ${h.posClass}`}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 );
               })}
 

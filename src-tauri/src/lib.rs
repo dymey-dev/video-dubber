@@ -3,6 +3,7 @@ pub mod error;
 pub mod export;
 pub mod media;
 pub mod project;
+pub mod transcribe;
 pub mod tts;
 pub mod types;
 pub mod validation;
@@ -23,6 +24,7 @@ pub fn run() {
             captions::import_captions,
             tts::list_tts_voices,
             tts::synthesize_speech,
+            transcribe::transcribe_track,
             export::get_export_status,
             export::export_project,
             export::cancel_export,
@@ -264,6 +266,7 @@ mod tests {
                 fps: 30,
                 format: "mp4".to_string(),
                 quality: "high".to_string(),
+                burn_captions: true,
             },
         })
         .unwrap_err();
@@ -488,6 +491,7 @@ mod tests {
                 fps: 24,
                 format: "mp4".to_string(),
                 quality: "draft".to_string(),
+                burn_captions: true,
             },
         })
         .expect("overlay export should succeed");

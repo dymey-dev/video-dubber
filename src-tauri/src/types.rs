@@ -342,6 +342,24 @@ pub struct EffectClipProps {
     pub effect_type: String,
     #[serde(default = "default_effect_blur")]
     pub blur: f64,
+    #[serde(default)]
+    pub mask_type: Option<String>,
+    #[serde(default)]
+    pub mask_feather: Option<f64>,
+    #[serde(default)]
+    pub mask_size: Option<f64>,
+    #[serde(default)]
+    pub mask_width: Option<f64>,
+    #[serde(default)]
+    pub mask_height: Option<f64>,
+    #[serde(default)]
+    pub mask_position_x: Option<f64>,
+    #[serde(default)]
+    pub mask_position_y: Option<f64>,
+    #[serde(default)]
+    pub mask_rotation: Option<f64>,
+    #[serde(default)]
+    pub mask_invert: Option<bool>,
 }
 
 fn default_effect_type() -> String {
@@ -357,6 +375,15 @@ impl Default for EffectClipProps {
         Self {
             effect_type: default_effect_type(),
             blur: default_effect_blur(),
+            mask_type: None,
+            mask_feather: None,
+            mask_size: None,
+            mask_width: None,
+            mask_height: None,
+            mask_position_x: None,
+            mask_position_y: None,
+            mask_rotation: None,
+            mask_invert: None,
         }
     }
 }
@@ -488,6 +515,12 @@ pub struct ExportSettings {
     pub fps: u32,
     pub format: String,
     pub quality: String,
+    #[serde(default = "default_true")]
+    pub burn_captions: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -573,4 +606,65 @@ pub struct SynthesizeSpeechRequest {
 #[ts(export, export_to = "../../src/bindings/")]
 pub struct SynthesizeSpeechResponse {
     pub asset: MediaAsset,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/bindings/")]
+pub struct TranscriptClipInput {
+    pub clip_id: String,
+    pub path: String,
+    #[ts(type = "number")]
+    pub start_ms: i64,
+    #[ts(type = "number")]
+    pub duration_ms: i64,
+    #[ts(type = "number")]
+    pub source_start_ms: i64,
+    #[ts(type = "number")]
+    pub source_duration_ms: i64,
+    pub speed: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/bindings/")]
+pub struct TranscribeTrackRequest {
+    pub clips: Vec<TranscriptClipInput>,
+    pub language: Option<String>,
+    pub model_size: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/bindings/")]
+pub struct TranscriptWord {
+    pub word: String,
+    #[ts(type = "number")]
+    pub start_ms: i64,
+    #[ts(type = "number")]
+    pub end_ms: i64,
+    pub probability: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/bindings/")]
+pub struct TranscriptSegment {
+    pub id: String,
+    pub clip_id: String,
+    #[ts(type = "number")]
+    pub start_ms: i64,
+    #[ts(type = "number")]
+    pub end_ms: i64,
+    pub text: String,
+    pub words: Vec<TranscriptWord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/bindings/")]
+pub struct TranscribeTrackResponse {
+    pub language: String,
+    pub language_probability: f64,
+    pub segments: Vec<TranscriptSegment>,
 }

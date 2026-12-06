@@ -419,7 +419,12 @@ fn export_project_with_progress(
         .project
         .clips
         .iter()
-        .filter(|c| c.kind == TrackKind::Captions && c.caption_props.is_some())
+        .filter(|c| {
+            c.kind == TrackKind::Captions
+                && c.caption_props
+                    .as_ref()
+                    .is_some_and(|cp| request.settings.burn_captions || cp.is_text)
+        })
         .collect();
     caption_clips.sort_by_key(|c| c.start_ms);
 
@@ -748,14 +753,71 @@ fn export_project_with_progress(
                         "[{}]split=2[{}][{}]",
                         last_video_label, dry_label, wet_label
                     ));
-                    filter_lines.push(format!(
-                        "[{}]gblur=sigma={:.2}[{}]",
-                        wet_label, sigma, blur_label
-                    ));
-                    filter_lines.push(format!(
-                        "[{}][{}]overlay=enable='between(t,{:.3},{:.3})':eof_action=pass[{}]",
-                        dry_label, blur_label, start_sec, end_sec, out_label
-                    ));
+
+                    let mask_type = ep.mask_type.as_deref().unwrap_or("none");
+                    let invert = ep.mask_invert.unwrap_or(false);
+                    if mask_type != "none" && !invert && (mask_type == "rectangle" || mask_type == "horizontal" || mask_type == "mirror") {
+                        let s = (ep.mask_size.unwrap_or(100.0) / 100.0).clamp(0.1, 3.0);
+                        let (base_w, base_h) = if let (Some(mw), Some(mh)) = (ep.mask_width, ep.mask_height) {
+                            ((mw / 100.0) * out_w as f64, (mh / 100.0) * out_h as f64)
+                        } else if mask_type == "horizontal" {
+                            (out_w as f64, out_h as f64 * 0.5 * s)
+                        } else if mask_type == "mirror" {
+                            (out_w as f64, out_h as f64 * 0.36 * s)
+                        } else {
+                            (out_w as f64 * 0.76 * s, out_h as f64 * 0.76 * s)
+                        };
+                        let px = ep.mask_position_x.unwrap_or(0.0) * coord_scale;
+                        let py = ep.mask_position_y.unwrap_or(0.0) * coord_scale;
+                        let cx = out_w as f64 / 2.0 + px;
+                        let cy = out_h as f64 / 2.0 + py;
+                        let x0 = ((cx - base_w / 2.0).round() as i64).clamp(0, (out_w as i64 - 2).max(0));
+                        let y0 = ((cy - base_h / 2.0).round() as i64).clamp(0, (out_h as i64 - 2).max(0));
+                        let x1 = ((cx + base_w / 2.0).round() as i64).clamp(x0 + 2, out_w as i64);
+                        let y1 = ((cy + base_h / 2.0).round() as i64).clamp(y0 + 2, out_h as i64);
+                        let cw = (x1 - x0).max(2);
+                        let ch = (y1 - y0).max(2);
+                        filter_lines.push(format!(
+                            "[{}]crop={}:{}:{}:{},gblur=sigma={:.2}[{}]",
+                            wet_label, cw, ch, x0, y0, sigma, blur_label
+                        ));
+                        filter_lines.push(format!(
+                            "[{}][{}]overlay=x={}:y={}:enable='between(t,{:.3},{:.3})':eof_action=pass[{}]",
+                            dry_label, blur_label, x0, y0, start_sec, end_sec, out_label
+                        ));
+                    } else if mask_type == "circle" && !invert {
+                        let s = (ep.mask_size.unwrap_or(100.0) / 100.0).clamp(0.1, 3.0);
+                        let min_side = out_w.min(out_h) as f64;
+                        let (bw, bh) = if let (Some(mw), Some(mh)) = (ep.mask_width, ep.mask_height) {
+                            ((mw / 100.0) * out_w as f64, (mh / 100.0) * out_h as f64)
+                        } else {
+                            let d = min_side * 0.84 * s;
+                            (d, d)
+                        };
+                        let px = ep.mask_position_x.unwrap_or(0.0) * coord_scale;
+                        let py = ep.mask_position_y.unwrap_or(0.0) * coord_scale;
+                        let cx = out_w as f64 / 2.0 + px;
+                        let cy = out_h as f64 / 2.0 + py;
+                        let rx = (bw / 2.0).max(2.0);
+                        let ry = (bh / 2.0).max(2.0);
+                        filter_lines.push(format!(
+                            "[{}]gblur=sigma={:.2},format=yuva420p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='if(lte(pow((X-{:.1})/{:.1},2)+pow((Y-{:.1})/{:.1},2),1),255,0)'[{}]",
+                            wet_label, sigma, cx, rx, cy, ry, blur_label
+                        ));
+                        filter_lines.push(format!(
+                            "[{}][{}]overlay=enable='between(t,{:.3},{:.3})':eof_action=pass[{}]",
+                            dry_label, blur_label, start_sec, end_sec, out_label
+                        ));
+                    } else {
+                        filter_lines.push(format!(
+                            "[{}]gblur=sigma={:.2}[{}]",
+                            wet_label, sigma, blur_label
+                        ));
+                        filter_lines.push(format!(
+                            "[{}][{}]overlay=enable='between(t,{:.3},{:.3})':eof_action=pass[{}]",
+                            dry_label, blur_label, start_sec, end_sec, out_label
+                        ));
+                    }
                     last_video_label = out_label;
                 }
             }

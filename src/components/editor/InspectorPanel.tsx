@@ -1092,17 +1092,17 @@ function CaptionInspector({
       className="flex flex-col"
     >
       <div className="border-b border-border px-3 py-2">
-        <TabsList className="grid w-full grid-cols-4">
-          <TabsTrigger value="basic" className="px-1 text-[11px]">
+        <TabsList className="grid w-full min-w-0 grid-cols-4">
+          <TabsTrigger value="basic" className="min-w-0 truncate px-0.5 text-[10px]">
             Basic
           </TabsTrigger>
-          <TabsTrigger value="presets" className="px-1 text-[11px]">
+          <TabsTrigger value="presets" className="min-w-0 truncate px-0.5 text-[10px]">
             Presets
           </TabsTrigger>
-          <TabsTrigger value="tts" className="px-1 text-[11px]">
+          <TabsTrigger value="tts" className="min-w-0 truncate px-0.5 text-[10px]">
             Speech
           </TabsTrigger>
-          <TabsTrigger value="pronunciation" className="px-1 text-[11px]">
+          <TabsTrigger value="pronunciation" className="min-w-0 truncate px-0.5 text-[10px]">
             Pronounce
           </TabsTrigger>
         </TabsList>
@@ -2101,243 +2101,29 @@ function VideoInspector({
 
   if (subView === "mask") {
     return (
-      <div className="flex flex-col">
-        <div className="flex items-center justify-between border-b border-border px-3 py-2.5">
-          <button
-            type="button"
-            onClick={() => setSubView("basic")}
-            className="flex items-center gap-1.5 text-xs font-semibold text-foreground hover:text-primary cursor-pointer"
-          >
-            <ChevronLeftIcon className="size-4" />
-            <span>Mask</span>
-          </button>
-        </div>
-
-        <div className="border-b border-border px-3 py-3">
-          <div className="grid grid-cols-4 gap-2">
-            {MASK_OPTIONS.map((item) => {
-              const active = maskType === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() =>
-                    updateClipProps(clipId, { videoProps: { maskType: item.id } })
-                  }
-                  className="flex flex-col items-center gap-1 cursor-pointer"
-                >
-                  <div
-                    className={cn(
-                      "flex size-12 items-center justify-center rounded-lg border bg-muted/60 text-foreground transition-colors hover:bg-muted",
-                      active
-                        ? "border-ring bg-accent text-accent-foreground ring-1 ring-ring"
-                        : "border-border"
-                    )}
-                  >
-                    <MaskShapeIcon type={item.id} />
-                  </div>
-                  <span className="max-w-full truncate text-[10px] text-muted-foreground">
-                    {item.label}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        <div className="flex flex-col gap-3 border-b border-border px-3 py-3">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-foreground">Adjust</span>
-            <button
-              type="button"
-              aria-label="Reset mask adjust"
-              onClick={() =>
-                updateClipProps(clipId, {
-                  videoProps: {
-                    maskFeather: 0,
-                    maskSize: 100,
-                    maskPositionX: 0,
-                    maskPositionY: 0,
-                    maskRotation: 0,
-                    maskInvert: false,
-                  },
-                })
-              }
-              className="text-muted-foreground hover:text-foreground cursor-pointer"
-            >
-              <RotateCcwIcon className="size-3.5" />
-            </button>
-          </div>
-
-          <div className="flex flex-col gap-1.5">
-            <Label className="text-[11px] text-muted-foreground">Feather</Label>
-            <div className="flex items-center gap-2">
-              <Slider
-                aria-label="Mask feather"
-                min={0}
-                max={100}
-                step={1}
-                value={[maskFeather]}
-                onValueChange={([v]) =>
-                  updateClipProps(clipId, { videoProps: { maskFeather: v } }, false)
-                }
-                onValueCommit={([v]) =>
-                  updateClipProps(clipId, { videoProps: { maskFeather: v } }, true)
-                }
-                className="flex-1"
-              />
-              <Input
-                type="number"
-                min={0}
-                max={100}
-                value={Math.round(maskFeather)}
-                onChange={(e) =>
-                  updateClipProps(clipId, {
-                    videoProps: {
-                      maskFeather: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
-                    },
-                  })
-                }
-                className="h-7 w-16 text-xs tabular-timecode"
-              />
-            </div>
-          </div>
-
-          <div className="flex flex-col gap-1.5">
-            <Label className="text-[11px] text-muted-foreground">Size</Label>
-            <div className="flex items-center gap-2">
-              <Slider
-                aria-label="Mask size"
-                min={10}
-                max={300}
-                step={1}
-                value={[maskSize]}
-                onValueChange={([v]) =>
-                  updateClipProps(clipId, { videoProps: { maskSize: v } }, false)
-                }
-                onValueCommit={([v]) =>
-                  updateClipProps(clipId, { videoProps: { maskSize: v } }, true)
-                }
-                className="flex-1"
-              />
-              <Input
-                type="number"
-                min={10}
-                max={300}
-                value={Math.round(maskSize)}
-                onChange={(e) =>
-                  updateClipProps(clipId, {
-                    videoProps: {
-                      maskSize: Math.max(10, Math.min(300, Number(e.target.value) || 100)),
-                    },
-                  })
-                }
-                className="h-7 w-16 text-xs tabular-timecode"
-              />
-            </div>
-          </div>
-
-          <div className="flex flex-col gap-1.5">
-            <Label className="text-[11px] text-muted-foreground">Position</Label>
-            <div className="grid grid-cols-2 gap-2">
-              <div className="relative">
-                <Input
-                  aria-label="Mask position X"
-                  type="number"
-                  value={Math.round(maskPosX)}
-                  onChange={(e) =>
-                    updateClipProps(clipId, {
-                      videoProps: { maskPositionX: Number(e.target.value) || 0 },
-                    })
-                  }
-                  className="h-7 pr-5 text-xs tabular-timecode"
-                />
-                <span className="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 text-[10px] text-muted-foreground">
-                  X
-                </span>
-              </div>
-              <div className="relative">
-                <Input
-                  aria-label="Mask position Y"
-                  type="number"
-                  value={Math.round(maskPosY)}
-                  onChange={(e) =>
-                    updateClipProps(clipId, {
-                      videoProps: { maskPositionY: Number(e.target.value) || 0 },
-                    })
-                  }
-                  className="h-7 pr-5 text-xs tabular-timecode"
-                />
-                <span className="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 text-[10px] text-muted-foreground">
-                  Y
-                </span>
-              </div>
-            </div>
-          </div>
-
-          <div className="flex flex-col gap-1.5">
-            <Label className="text-[11px] text-muted-foreground">Rotation</Label>
-            <div className="flex items-center gap-2">
-              <Slider
-                aria-label="Mask rotation"
-                min={-180}
-                max={180}
-                step={1}
-                value={[maskRotation]}
-                onValueChange={([v]) =>
-                  updateClipProps(clipId, { videoProps: { maskRotation: v } }, false)
-                }
-                onValueCommit={([v]) =>
-                  updateClipProps(clipId, { videoProps: { maskRotation: v } }, true)
-                }
-                className="flex-1"
-              />
-              <Input
-                type="number"
-                min={-180}
-                max={180}
-                value={Math.round(maskRotation)}
-                onChange={(e) =>
-                  updateClipProps(clipId, {
-                    videoProps: {
-                      maskRotation: Math.max(-180, Math.min(180, Number(e.target.value) || 0)),
-                    },
-                  })
-                }
-                className="h-7 w-16 text-xs tabular-timecode"
-              />
-            </div>
-          </div>
-        </div>
-
-        <div className="flex items-center justify-between px-3 py-3">
-          <button
-            type="button"
-            aria-pressed={maskInvert}
-            onClick={() =>
-              updateClipProps(clipId, { videoProps: { maskInvert: !maskInvert } })
-            }
-            className={cn(
-              "flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer",
-              maskInvert
-                ? "border-ring bg-accent text-accent-foreground"
-                : "border-border bg-muted/40 text-muted-foreground hover:text-foreground"
-            )}
-          >
-            <span>Invert</span>
-          </button>
-
-          <Button
-            type="button"
-            variant="default"
-            size="sm"
-            onClick={() => setSubView("basic")}
-            className="h-8 px-4 text-xs font-semibold"
-          >
-            Done
-          </Button>
-        </div>
-      </div>
+      <MaskSubView
+        maskType={maskType}
+        maskFeather={maskFeather}
+        maskSize={maskSize}
+        maskPosX={maskPosX}
+        maskPosY={maskPosY}
+        maskRotation={maskRotation}
+        maskInvert={maskInvert}
+        onPatch={(patch, commit = true) => updateClipProps(clipId, { videoProps: patch }, commit)}
+        onReset={() =>
+          updateClipProps(clipId, {
+            videoProps: {
+              maskFeather: 0,
+              maskSize: 100,
+              maskPositionX: 0,
+              maskPositionY: 0,
+              maskRotation: 0,
+              maskInvert: false,
+            },
+          })
+        }
+        onDone={() => setSubView("basic")}
+      />
     );
   }
 
@@ -2684,6 +2470,233 @@ function VideoInspector({
   );
 }
 
+function MaskSubView({
+  maskType,
+  maskFeather,
+  maskSize,
+  maskPosX,
+  maskPosY,
+  maskRotation,
+  maskInvert,
+  onPatch,
+  onReset,
+  onDone,
+}: {
+  maskType: string;
+  maskFeather: number;
+  maskSize: number;
+  maskPosX: number;
+  maskPosY: number;
+  maskRotation: number;
+  maskInvert: boolean;
+  onPatch: (patch: Record<string, unknown>, commit?: boolean) => void;
+  onReset: () => void;
+  onDone: () => void;
+}) {
+  return (
+    <div className="flex flex-col">
+      <div className="flex items-center justify-between border-b border-border px-3 py-2.5">
+        <button
+          type="button"
+          onClick={onDone}
+          className="flex items-center gap-1.5 text-xs font-semibold text-foreground hover:text-primary cursor-pointer"
+        >
+          <ChevronLeftIcon className="size-4" />
+          <span>Mask</span>
+        </button>
+      </div>
+
+      <div className="border-b border-border px-3 py-3">
+        <div className="grid grid-cols-4 gap-2">
+          {MASK_OPTIONS.map((item) => {
+            const active = maskType === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => onPatch({ maskType: item.id })}
+                className="flex flex-col items-center gap-1 cursor-pointer"
+              >
+                <div
+                  className={cn(
+                    "flex size-12 items-center justify-center rounded-lg border bg-muted/60 text-foreground transition-colors hover:bg-muted",
+                    active
+                      ? "border-ring bg-accent text-accent-foreground ring-1 ring-ring"
+                      : "border-border"
+                  )}
+                >
+                  <MaskShapeIcon type={item.id} />
+                </div>
+                <span className="max-w-full truncate text-[10px] text-muted-foreground">
+                  {item.label}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="flex flex-col gap-3 border-b border-border px-3 py-3">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-semibold text-foreground">Adjust</span>
+          <button
+            type="button"
+            aria-label="Reset mask adjust"
+            onClick={onReset}
+            className="text-muted-foreground hover:text-foreground cursor-pointer"
+          >
+            <RotateCcwIcon className="size-3.5" />
+          </button>
+        </div>
+
+        <div className="flex flex-col gap-1.5">
+          <Label className="text-[11px] text-muted-foreground">Feather</Label>
+          <div className="flex items-center gap-2">
+            <Slider
+              aria-label="Mask feather"
+              min={0}
+              max={100}
+              step={1}
+              value={[maskFeather]}
+              onValueChange={([v]) => onPatch({ maskFeather: v }, false)}
+              onValueCommit={([v]) => onPatch({ maskFeather: v }, true)}
+              className="flex-1"
+            />
+            <Input
+              type="number"
+              min={0}
+              max={100}
+              value={Math.round(maskFeather)}
+              onChange={(e) =>
+                onPatch({
+                  maskFeather: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
+                })
+              }
+              className="h-7 w-16 text-xs tabular-timecode"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-col gap-1.5">
+          <Label className="text-[11px] text-muted-foreground">Size</Label>
+          <div className="flex items-center gap-2">
+            <Slider
+              aria-label="Mask size"
+              min={10}
+              max={300}
+              step={1}
+              value={[maskSize]}
+              onValueChange={([v]) => onPatch({ maskSize: v }, false)}
+              onValueCommit={([v]) => onPatch({ maskSize: v }, true)}
+              className="flex-1"
+            />
+            <Input
+              type="number"
+              min={10}
+              max={300}
+              value={Math.round(maskSize)}
+              onChange={(e) =>
+                onPatch({
+                  maskSize: Math.max(10, Math.min(300, Number(e.target.value) || 100)),
+                })
+              }
+              className="h-7 w-16 text-xs tabular-timecode"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-col gap-1.5">
+          <Label className="text-[11px] text-muted-foreground">Position</Label>
+          <div className="grid grid-cols-2 gap-2">
+            <div className="relative">
+              <Input
+                aria-label="Mask position X"
+                type="number"
+                value={Math.round(maskPosX)}
+                onChange={(e) =>
+                  onPatch({ maskPositionX: Number(e.target.value) || 0 })
+                }
+                className="h-7 pr-5 text-xs tabular-timecode"
+              />
+              <span className="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 text-[10px] text-muted-foreground">
+                X
+              </span>
+            </div>
+            <div className="relative">
+              <Input
+                aria-label="Mask position Y"
+                type="number"
+                value={Math.round(maskPosY)}
+                onChange={(e) =>
+                  onPatch({ maskPositionY: Number(e.target.value) || 0 })
+                }
+                className="h-7 pr-5 text-xs tabular-timecode"
+              />
+              <span className="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 text-[10px] text-muted-foreground">
+                Y
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-col gap-1.5">
+          <Label className="text-[11px] text-muted-foreground">Rotation</Label>
+          <div className="flex items-center gap-2">
+            <Slider
+              aria-label="Mask rotation"
+              min={-180}
+              max={180}
+              step={1}
+              value={[maskRotation]}
+              onValueChange={([v]) => onPatch({ maskRotation: v }, false)}
+              onValueCommit={([v]) => onPatch({ maskRotation: v }, true)}
+              className="flex-1"
+            />
+            <Input
+              type="number"
+              min={-180}
+              max={180}
+              value={Math.round(maskRotation)}
+              onChange={(e) =>
+                onPatch({
+                  maskRotation: Math.max(-180, Math.min(180, Number(e.target.value) || 0)),
+                })
+              }
+              className="h-7 w-16 text-xs tabular-timecode"
+            />
+          </div>
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between px-3 py-3">
+        <button
+          type="button"
+          aria-pressed={maskInvert}
+          onClick={() => onPatch({ maskInvert: !maskInvert })}
+          className={cn(
+            "flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer",
+            maskInvert
+              ? "border-ring bg-accent text-accent-foreground"
+              : "border-border bg-muted/40 text-muted-foreground hover:text-foreground"
+          )}
+        >
+          <span>Invert</span>
+        </button>
+
+        <Button
+          type="button"
+          variant="default"
+          size="sm"
+          onClick={onDone}
+          className="h-8 px-4 text-xs font-semibold"
+        >
+          Done
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 function EffectInspector({
   clipId,
   ep,
@@ -2694,7 +2707,57 @@ function EffectInspector({
   onClose: () => void;
 }) {
   const { updateClipProps } = useEditor();
+  const [subView, setSubView] = useState<"basic" | "mask">("basic");
   const blurVal = Math.round(ep.blur ?? 50);
+  const maskType = ep.maskType ?? "none";
+  const maskFeather = ep.maskFeather ?? 0;
+  const maskSize = ep.maskSize ?? 100;
+  const maskPosX = ep.maskPositionX ?? 0;
+  const maskPosY = ep.maskPositionY ?? 0;
+  const maskRotation = ep.maskRotation ?? 0;
+  const maskInvert = Boolean(ep.maskInvert);
+  const activeMaskLabel = MASK_OPTIONS.find((m) => m.id === maskType)?.label ?? "None";
+
+  if (subView === "mask") {
+    return (
+      <MaskSubView
+        maskType={maskType}
+        maskFeather={maskFeather}
+        maskSize={maskSize}
+        maskPosX={maskPosX}
+        maskPosY={maskPosY}
+        maskRotation={maskRotation}
+        maskInvert={maskInvert}
+        onPatch={(patch, commit = true) =>
+          updateClipProps(
+            clipId,
+            {
+              effectProps:
+                "maskSize" in patch
+                  ? { ...patch, maskWidth: undefined, maskHeight: undefined }
+                  : patch,
+            },
+            commit
+          )
+        }
+        onReset={() =>
+          updateClipProps(clipId, {
+            effectProps: {
+              maskFeather: 0,
+              maskSize: 100,
+              maskWidth: undefined,
+              maskHeight: undefined,
+              maskPositionX: 0,
+              maskPositionY: 0,
+              maskRotation: 0,
+              maskInvert: false,
+            },
+          })
+        }
+        onDone={() => setSubView("basic")}
+      />
+    );
+  }
 
   return (
     <div className="flex flex-col">
@@ -2760,6 +2823,24 @@ function EffectInspector({
           </div>
         </div>
       </div>
+
+      {/* Mask */}
+      <div className="border-t border-border px-3 py-3">
+        <span className="mb-2 block text-xs font-semibold text-foreground">Mask</span>
+        <button
+          type="button"
+          onClick={() => setSubView("mask")}
+          className="flex w-full items-center justify-between rounded-lg px-1 py-1 text-left transition-colors hover:bg-muted/60 cursor-pointer"
+        >
+          <span className="flex items-center gap-2.5">
+            <span className="flex size-8 items-center justify-center rounded-md border border-border bg-muted/60 text-foreground">
+              <MaskShapeIcon type={maskType} />
+            </span>
+            <span className="text-xs text-muted-foreground">{activeMaskLabel}</span>
+          </span>
+          <ChevronRightIcon className="size-4 text-muted-foreground" />
+        </button>
+      </div>
     </div>
   );
 }
@@ -2805,13 +2886,13 @@ export function InspectorPanel({ width, collapsed, onToggleCollapse }: Inspector
         </Tooltip>
       </div>
 
-      <ScrollArea className="flex-1">
+      <ScrollArea className="flex-1 min-w-0 [&_[data-radix-scroll-area-viewport]>div]:!block">
         {!selectedClip ? (
           <div className="flex h-48 items-center justify-center px-5 text-center">
             <p className="text-xs text-muted-foreground">Select a clip to edit its properties.</p>
           </div>
         ) : (
-          <div className="flex flex-col">
+          <div className="flex w-full min-w-0 flex-col">
             {selectedClip.kind === "video" && selectedClip.videoProps && (
               <VideoInspector
                 key={selectedClip.id}

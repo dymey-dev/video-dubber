@@ -1,21 +1,38 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   CaptionsIcon,
+  CheckIcon,
+  CheckSquareIcon,
+  ClipboardPasteIcon,
   FileAudioIcon,
   FileVideoIcon,
+  ImagePlusIcon,
+  Loader2Icon,
+  Maximize2Icon,
   PanelLeftCloseIcon,
+  PauseIcon,
   PlayIcon,
   PlusIcon,
+  ScrollTextIcon,
   SparklesIcon,
   Trash2Icon,
   UploadCloudIcon,
   UploadIcon,
+  XIcon,
 } from "lucide-react";
 import type { MediaAsset } from "@/bindings/MediaAsset";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
@@ -47,8 +64,10 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
     selectedClip,
     importMediaFiles,
     addAssetToTimeline,
+    deleteAssets,
     addCaptionClip,
     importCaptionFile,
+    importCaptionsFromText,
     addAudioTrack,
     updateClipProps,
     voiceProfiles,
@@ -59,10 +78,83 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
     deleteClip,
     setCurrentTimeMs,
     setIsPlaying,
+    transcriptSegments,
+    transcriptLanguage,
+    isTranscribing,
+    transcriptProgress,
+    transcribeTrack,
+    updateTranscriptSegment,
+    deleteTranscriptSegment,
+    addTranscriptToCaptions,
+    setActiveTool,
   } = useEditor();
 
   const [captionsListOpen, setCaptionsListOpen] = useState(false);
+  const [pasteDialogOpen, setPasteDialogOpen] = useState(false);
+  const [pasteDraft, setPasteDraft] = useState("");
   const [isDragHover, setIsDragHover] = useState(false);
+  const [previewTarget, setPreviewTarget] = useState<{
+    asset: MediaAsset;
+    top: number;
+    left: number;
+  } | null>(null);
+  const [assetContextMenu, setAssetContextMenu] = useState<{
+    assetId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const assetMenuRef = useRef<HTMLDivElement | null>(null);
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const [selectedAssetIds, setSelectedAssetIds] = useState<string[]>([]);
+  const [transcriptLang, setTranscriptLang] = useState("auto");
+  const [transcriptTrackId, setTranscriptTrackId] = useState("");
+  const [transcriptModel, setTranscriptModel] = useState("large-v3");
+
+  useEffect(() => {
+    if (!assetContextMenu) return;
+    const onDown = (ev: MouseEvent) => {
+      if (assetMenuRef.current && !assetMenuRef.current.contains(ev.target as Node)) {
+        setAssetContextMenu(null);
+      }
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setAssetContextMenu(null);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [assetContextMenu]);
+
+  const toggleAssetSelection = (assetId: string) => {
+    setSelectedAssetIds((prev) =>
+      prev.includes(assetId) ? prev.filter((id) => id !== assetId) : [...prev, assetId]
+    );
+  };
+
+  const handleDeleteAssets = (ids: string[]) => {
+    if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    deleteAssets(ids);
+    setSelectedAssetIds((prev) => prev.filter((id) => !idSet.has(id)));
+    if (previewTarget && idSet.has(previewTarget.asset.id)) {
+      setPreviewTarget(null);
+    }
+    setAssetContextMenu(null);
+  };
+
+  const handleAddAssetsToTimeline = (ids: string[]) => {
+    if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    for (const asset of project.assets) {
+      if (idSet.has(asset.id)) {
+        addAssetToTimeline(asset);
+      }
+    }
+    setAssetContextMenu(null);
+  };
 
   // Listen to native OS file drops when running inside Tauri
   useEffect(() => {
@@ -95,17 +187,47 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
     return null;
   }
 
-  const renderAssetCard = (asset: MediaAsset) => (
-    <div
-      key={asset.id}
-      onMouseDown={(e) => {
-        if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
-        e.preventDefault();
-        startLibraryDrag({ kind: "asset", asset }, e.clientX, e.clientY);
-      }}
-      className="group flex select-none flex-col gap-1.5 rounded-md border border-border bg-card p-2 transition-colors hover:border-ring/60 cursor-grab active:cursor-grabbing"
-    >
-      <div className="relative flex h-24 w-full items-center justify-center overflow-hidden rounded-sm bg-muted">
+  const renderAssetCard = (asset: MediaAsset) => {
+    const isSelected = selectedAssetIds.includes(asset.id);
+    return (
+      <div
+        key={asset.id}
+        data-asset-card="true"
+        onMouseDown={(e) => {
+          if (multiSelectMode || e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
+          e.preventDefault();
+          startLibraryDrag({ kind: "asset", asset }, e.clientX, e.clientY);
+        }}
+        onClick={(e) => {
+          if (!multiSelectMode || (e.target as HTMLElement).closest("button")) return;
+          e.stopPropagation();
+          toggleAssetSelection(asset.id);
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setPreviewTarget(null);
+          setAssetContextMenu({ assetId: asset.id, x: e.clientX, y: e.clientY });
+        }}
+        className={cn(
+          "group flex select-none flex-col gap-1.5 rounded-md border border-border bg-card p-2 transition-colors hover:border-ring/60",
+          multiSelectMode ? "cursor-pointer" : "cursor-grab active:cursor-grabbing",
+          multiSelectMode && isSelected && "border-primary ring-2 ring-ring"
+        )}
+      >
+        <div className="relative flex h-24 w-full items-center justify-center overflow-hidden rounded-sm bg-muted">
+          {multiSelectMode && (
+            <span
+              className={cn(
+                "absolute left-1.5 top-1.5 z-10 flex size-4 items-center justify-center rounded border transition-colors",
+                isSelected
+                  ? "border-primary bg-primary text-primary-foreground"
+                  : "border-border bg-card/90 text-transparent"
+              )}
+            >
+              <CheckIcon className="size-3" />
+            </span>
+          )}
         {asset.kind === "image" ? (
           <img
             src={
@@ -131,9 +253,29 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
             <span className="text-[10px] font-medium uppercase">Audio</span>
           </div>
         )}
-        <span className="tabular-timecode absolute right-1.5 bottom-1.5 rounded bg-foreground/80 px-1.5 py-0.5 text-[10px] font-medium text-primary-foreground">
+        <span className="tabular-timecode absolute left-1.5 bottom-1.5 rounded bg-foreground/80 px-1.5 py-0.5 text-[10px] font-medium text-primary-foreground">
           {formatTimecode(asset.durationMs)}
         </span>
+        <button
+          type="button"
+          aria-label={`Preview ${asset.name}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            const rect = e.currentTarget.closest("[data-asset-card]")?.getBoundingClientRect();
+            const popupH = asset.kind === "audio" ? 210 : 420;
+            setPreviewTarget({
+              asset,
+              top: rect
+                ? Math.min(window.innerHeight - popupH - 16, Math.max(48, rect.top - 40))
+                : 96,
+              left: rect ? Math.min(window.innerWidth - 304, rect.right + 12) : width + 56,
+            });
+          }}
+          title="Preview"
+          className="absolute right-1.5 bottom-1.5 flex size-6 items-center justify-center rounded bg-foreground/80 text-primary-foreground opacity-0 shadow-xs transition-opacity group-hover:opacity-100 hover:bg-primary cursor-pointer"
+        >
+          <Maximize2Icon className="size-3.5" />
+        </button>
       </div>
 
       <div className="flex items-center justify-between gap-1.5">
@@ -155,7 +297,56 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
         </Tooltip>
       </div>
     </div>
-  );
+    );
+  };
+
+  const renderMultiSelectBar = () => {
+    if (!multiSelectMode) return null;
+    return (
+      <div className="flex items-center justify-between gap-1.5 rounded-md border border-border bg-muted/60 px-2 py-1.5">
+        <span className="text-[11px] font-medium text-foreground">
+          {selectedAssetIds.length} selected
+        </span>
+        <div className="flex items-center gap-1">
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            className="h-6 px-2 text-[11px]"
+            disabled={selectedAssetIds.length === 0}
+            onClick={() => handleAddAssetsToTimeline(selectedAssetIds)}
+          >
+            <PlusIcon className="size-3" />
+            Add
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            className="size-6 text-destructive hover:bg-destructive/10 hover:text-destructive"
+            aria-label="Delete selected media"
+            disabled={selectedAssetIds.length === 0}
+            onClick={() => handleDeleteAssets(selectedAssetIds)}
+          >
+            <Trash2Icon className="size-3.5" />
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            className="size-6"
+            aria-label="Exit multi-select"
+            onClick={() => {
+              setMultiSelectMode(false);
+              setSelectedAssetIds([]);
+            }}
+          >
+            <XIcon className="size-3.5" />
+          </Button>
+        </div>
+      </div>
+    );
+  };
 
   const audioAssets = project.assets.filter((a) => a.kind === "audio");
   const captionClips = project.clips
@@ -218,9 +409,12 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
                   </p>
                 </div>
               ) : (
-                <div className="grid grid-cols-2 gap-2">
-                  {project.assets.map(renderAssetCard)}
-                </div>
+                <>
+                  {renderMultiSelectBar()}
+                  <div className="grid grid-cols-2 gap-2">
+                    {project.assets.map(renderAssetCard)}
+                  </div>
+                </>
               )}
             </>
           )}
@@ -264,9 +458,12 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
                   No audio files imported yet.
                 </p>
               ) : (
-                <div className="grid grid-cols-2 gap-2">
-                  {audioAssets.map(renderAssetCard)}
-                </div>
+                <>
+                  {renderMultiSelectBar()}
+                  <div className="grid grid-cols-2 gap-2">
+                    {audioAssets.map(renderAssetCard)}
+                  </div>
+                </>
               )}
             </>
           )}
@@ -351,6 +548,22 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
                       Supports: .srt, .vtt, .txt
                     </span>
                   </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setPasteDialogOpen(true)}
+                    className="flex w-full flex-col items-center justify-center gap-1.5 rounded-lg border border-border bg-muted/70 px-4 py-6 text-center transition-colors hover:border-ring/50 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer"
+                  >
+                    <div className="flex size-8 items-center justify-center rounded-md text-foreground">
+                      <ClipboardPasteIcon className="size-5" />
+                    </div>
+                    <span className="text-sm font-semibold text-foreground">
+                      Paste from clipboard
+                    </span>
+                    <span className="text-xs text-muted-foreground">
+                      Supports: .srt, .vtt, or plain text
+                    </span>
+                  </button>
                 </>
               ) : (
                 <>
@@ -359,7 +572,7 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
                     <span className="text-xs font-semibold text-foreground">
                       Generate captions
                     </span>
-                    <div className="grid grid-cols-2 gap-2">
+                    <div className="grid grid-cols-3 gap-2">
                       <Tooltip>
                         <TooltipTrigger asChild>
                           <button
@@ -386,6 +599,20 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
                           </button>
                         </TooltipTrigger>
                         <TooltipContent>Upload caption file (.srt, .vtt, .txt)</TooltipContent>
+                      </Tooltip>
+
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <button
+                            type="button"
+                            aria-label="Paste from clipboard"
+                            onClick={() => setPasteDialogOpen(true)}
+                            className="flex h-10 items-center justify-center rounded-md border border-border bg-muted/70 text-foreground transition-colors hover:border-ring/50 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer"
+                          >
+                            <ClipboardPasteIcon className="size-4" />
+                          </button>
+                        </TooltipTrigger>
+                        <TooltipContent>Paste from clipboard</TooltipContent>
                       </Tooltip>
                     </div>
                   </div>
@@ -638,8 +865,623 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
               </div>
             </div>
           )}
+
+          {activeTool === "transcript" && (() => {
+            const assetMap = new Map(project.assets.map((a) => [a.id, a]));
+            const trackOptions = project.tracks
+              .filter((t) => t.kind === "video" || t.kind === "audio")
+              .map((track) => {
+                const clips = project.clips
+                  .filter((c) => {
+                    if (c.trackId !== track.id || !c.assetId) return false;
+                    const asset = assetMap.get(c.assetId);
+                    return asset && asset.kind !== "image";
+                  })
+                  .sort((a, b) => a.startMs - b.startMs);
+                const firstAsset = clips[0]?.assetId ? assetMap.get(clips[0].assetId) : undefined;
+                const thumb = clips[0]?.thumbnails?.[0] ?? firstAsset?.thumbnailDataUrl ?? null;
+                return { track, clips, thumb };
+              })
+              .filter((opt) => opt.clips.length > 0);
+
+            const videoTrackOptions = trackOptions.filter((o) => o.track.kind === "video");
+            const audioTrackOptions = trackOptions.filter((o) => o.track.kind === "audio");
+            const hasTimelineMedia = trackOptions.length > 0;
+            const selectedOption =
+              trackOptions.find((o) => o.track.id === transcriptTrackId) ?? trackOptions[0] ?? null;
+            const effectiveTrackId = selectedOption?.track.id ?? "";
+
+            return (
+              <div className="flex flex-col gap-3">
+                <div className="flex flex-col gap-3 rounded-xl border border-border bg-muted/40 p-3.5">
+                  <div className="flex flex-col items-center gap-1 text-center">
+                    <div className="flex size-8 items-center justify-center rounded-lg bg-accent text-accent-foreground">
+                      <ScrollTextIcon className="size-4" />
+                    </div>
+                    <h3 className="text-xs font-semibold text-foreground">
+                      Transcript-based editing
+                    </h3>
+                    <p className="text-[11px] leading-relaxed text-muted-foreground">
+                      Edit videos quickly by editing their transcripts.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor="transcript-lang" className="text-[11px] text-muted-foreground">
+                      Select spoken language
+                    </Label>
+                    <Select
+                      value={transcriptLang}
+                      onValueChange={setTranscriptLang}
+                      disabled={isTranscribing}
+                    >
+                      <SelectTrigger id="transcript-lang">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectGroup>
+                          <SelectItem value="auto">Auto-detect</SelectItem>
+                          <SelectItem value="en">English (US)</SelectItem>
+                          <SelectItem value="km">Khmer (ខ្មែរ)</SelectItem>
+                          <SelectItem value="zh">Chinese (中文)</SelectItem>
+                          <SelectItem value="ja">Japanese (日本語)</SelectItem>
+                          <SelectItem value="ko">Korean (한국어)</SelectItem>
+                          <SelectItem value="th">Thai (ไทย)</SelectItem>
+                          <SelectItem value="vi">Vietnamese (Tiếng Việt)</SelectItem>
+                          <SelectItem value="fr">French</SelectItem>
+                          <SelectItem value="es">Spanish</SelectItem>
+                          <SelectItem value="de">German</SelectItem>
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor="transcript-track" className="text-[11px] text-muted-foreground">
+                      Select track to transcribe
+                    </Label>
+                    <Select
+                      value={effectiveTrackId}
+                      onValueChange={setTranscriptTrackId}
+                      disabled={isTranscribing || !hasTimelineMedia}
+                    >
+                      <SelectTrigger id="transcript-track">
+                        <SelectValue placeholder="Select">
+                          {selectedOption ? selectedOption.track.name : "Select"}
+                        </SelectValue>
+                      </SelectTrigger>
+                      <SelectContent className="w-(--radix-select-trigger-width)">
+                        {videoTrackOptions.length > 0 && (
+                          <SelectGroup>
+                            <div className="px-2 py-1 text-[10px] font-medium text-muted-foreground">
+                              Video tracks
+                            </div>
+                            {videoTrackOptions.map(({ track, clips, thumb }) => (
+                              <SelectItem key={track.id} value={track.id} className="py-1.5">
+                                <div className="flex items-center gap-2">
+                                  <div className="flex size-7 shrink-0 items-center justify-center overflow-hidden rounded bg-muted">
+                                    {thumb ? (
+                                      <img
+                                        src={thumb}
+                                        alt={track.name}
+                                        className="size-full object-cover"
+                                      />
+                                    ) : (
+                                      <FileVideoIcon className="size-3.5 text-muted-foreground" />
+                                    )}
+                                  </div>
+                                  <div className="flex min-w-0 flex-col">
+                                    <span className="truncate text-xs font-medium text-foreground">
+                                      {track.name}
+                                    </span>
+                                    <span className="text-[10px] text-muted-foreground">
+                                      {clips.length} {clips.length === 1 ? "video clip" : "video clips"}
+                                    </span>
+                                  </div>
+                                </div>
+                              </SelectItem>
+                            ))}
+                          </SelectGroup>
+                        )}
+                        {audioTrackOptions.length > 0 && (
+                          <SelectGroup>
+                            <div className="px-2 py-1 text-[10px] font-medium text-muted-foreground">
+                              Audio tracks
+                            </div>
+                            {audioTrackOptions.map(({ track, clips }) => (
+                              <SelectItem key={track.id} value={track.id} className="py-1.5">
+                                <div className="flex items-center gap-2">
+                                  <div className="flex size-7 shrink-0 items-center justify-center rounded bg-muted text-audio-waveform">
+                                    <FileAudioIcon className="size-3.5" />
+                                  </div>
+                                  <div className="flex min-w-0 flex-col">
+                                    <span className="truncate text-xs font-medium text-foreground">
+                                      {track.name}
+                                    </span>
+                                    <span className="text-[10px] text-muted-foreground">
+                                      {clips.length} {clips.length === 1 ? "audio clip" : "audio clips"}
+                                    </span>
+                                  </div>
+                                </div>
+                              </SelectItem>
+                            ))}
+                          </SelectGroup>
+                        )}
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor="transcript-model" className="text-[11px] text-muted-foreground">
+                      Faster-Whisper model
+                    </Label>
+                    <Select
+                      value={transcriptModel}
+                      onValueChange={setTranscriptModel}
+                      disabled={isTranscribing || !hasTimelineMedia}
+                    >
+                      <SelectTrigger id="transcript-model">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectGroup>
+                          <SelectItem value="large-v3">large-v3 (Best accuracy)</SelectItem>
+                          <SelectItem value="large-v3-turbo">large-v3-turbo (Fast &amp; accurate)</SelectItem>
+                          <SelectItem value="medium">medium</SelectItem>
+                          <SelectItem value="small">small</SelectItem>
+                          <SelectItem value="base">base</SelectItem>
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="w-full"
+                    disabled={isTranscribing || !hasTimelineMedia || !effectiveTrackId}
+                    onClick={() => void transcribeTrack(effectiveTrackId, transcriptLang, transcriptModel)}
+                  >
+                    {isTranscribing ? (
+                      <>
+                        <Loader2Icon className="size-3.5 animate-spin" />
+                        Transcribing...
+                      </>
+                    ) : (
+                      "Transcribe"
+                    )}
+                  </Button>
+
+                  {isTranscribing && transcriptProgress && (
+                    <div className="flex flex-col gap-1">
+                      <div className="flex items-center justify-between text-[10px] text-muted-foreground">
+                        <span className="truncate">{transcriptProgress.message}</span>
+                        <span className="tabular-timecode shrink-0">
+                          {Math.round(transcriptProgress.percent)}%
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                        <div
+                          className="h-full bg-primary transition-all duration-200"
+                          style={{ width: `${Math.min(100, Math.max(0, transcriptProgress.percent))}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {transcriptSegments.length > 0 && (
+                  <div className="flex flex-col gap-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-semibold text-foreground">
+                          Transcript ({transcriptSegments.length})
+                        </span>
+                        {transcriptLanguage && (
+                          <Badge variant="outline" className="px-1.5 py-0 text-[10px] uppercase">
+                            {transcriptLanguage}
+                          </Badge>
+                        )}
+                      </div>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        className="h-7 px-2 text-[11px]"
+                        onClick={() => {
+                          addTranscriptToCaptions(false);
+                          setActiveTool("captions");
+                        }}
+                      >
+                        <CaptionsIcon className="size-3" />
+                        To Captions
+                      </Button>
+                    </div>
+
+                    <div className="flex flex-col gap-1.5">
+                      {transcriptSegments.map((seg) => (
+                        <div
+                          key={seg.id}
+                          className="group flex flex-col gap-1 rounded-lg border border-border bg-card p-2 transition-colors hover:border-ring/60"
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <button
+                              type="button"
+                              onClick={() => setCurrentTimeMs(seg.startMs)}
+                              className="tabular-timecode text-[10px] font-medium text-primary hover:underline cursor-pointer"
+                              title="Jump to timestamp"
+                            >
+                              {formatTimecode(seg.startMs)} → {formatTimecode(seg.endMs)}
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="Delete transcript segment"
+                              onClick={() => deleteTranscriptSegment(seg.id)}
+                              className="rounded p-0.5 text-muted-foreground opacity-0 transition-opacity hover:text-destructive group-hover:opacity-100 cursor-pointer"
+                            >
+                              <Trash2Icon className="size-3" />
+                            </button>
+                          </div>
+                          <textarea
+                            rows={2}
+                            value={seg.text}
+                            onChange={(e) => updateTranscriptSegment(seg.id, e.target.value)}
+                            className="w-full resize-none rounded bg-transparent text-xs leading-snug text-foreground outline-none focus-visible:bg-muted/40 focus-visible:ring-1 focus-visible:ring-ring"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </div>
       </ScrollArea>
+
+      <Dialog open={pasteDialogOpen} onOpenChange={setPasteDialogOpen}>
+        <DialogContent className="max-w-md rounded-xl border border-border bg-card p-4 text-foreground shadow-xl">
+          <DialogHeader>
+            <DialogTitle className="text-sm font-semibold">Paste captions</DialogTitle>
+            <DialogDescription className="text-xs text-muted-foreground">
+              Paste .srt, .vtt, or plain text lines below, then click Import.
+            </DialogDescription>
+          </DialogHeader>
+
+          <textarea
+            rows={9}
+            value={pasteDraft}
+            onChange={(e) => setPasteDraft(e.target.value)}
+            placeholder={"1\n00:00:01,000 --> 00:00:03,500\nHello world\n\nOr paste plain lines..."}
+            className="w-full resize-y rounded-lg border border-input bg-muted/40 p-2.5 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring"
+          />
+
+          <DialogFooter className="flex items-center justify-between gap-2 sm:justify-between">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={!pasteDraft}
+              onClick={() => setPasteDraft("")}
+            >
+              Clear
+            </Button>
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => setPasteDialogOpen(false)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={!pasteDraft.trim()}
+                onClick={() => {
+                  void importCaptionsFromText(pasteDraft).then((ok) => {
+                    if (ok) {
+                      setPasteDialogOpen(false);
+                      setPasteDraft("");
+                      setCaptionsListOpen(true);
+                    }
+                  });
+                }}
+              >
+                Import
+              </Button>
+            </div>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {previewTarget && (
+        <MediaAssetPreviewPopup
+          key={previewTarget.asset.id}
+          asset={previewTarget.asset}
+          top={previewTarget.top}
+          left={previewTarget.left}
+          onClose={() => setPreviewTarget(null)}
+          onAdd={() => addAssetToTimeline(previewTarget.asset)}
+        />
+      )}
+
+      {assetContextMenu && (() => {
+        const useBatch =
+          multiSelectMode &&
+          selectedAssetIds.includes(assetContextMenu.assetId) &&
+          selectedAssetIds.length > 1;
+        const targetIds = useBatch ? selectedAssetIds : [assetContextMenu.assetId];
+        const menuLeft = Math.min(assetContextMenu.x, window.innerWidth - 208);
+        const menuTop = Math.min(assetContextMenu.y, window.innerHeight - 156);
+        return (
+          <div
+            ref={assetMenuRef}
+            role="menu"
+            style={{ left: menuLeft, top: menuTop }}
+            className="fixed z-50 w-48 rounded-xl border border-border bg-card p-1.5 text-foreground shadow-xl"
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => handleDeleteAssets(targetIds)}
+              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-destructive transition-colors hover:bg-destructive/10 cursor-pointer"
+            >
+              <Trash2Icon className="size-4 shrink-0" />
+              <span>{useBatch ? `Delete (${targetIds.length})` : "Delete"}</span>
+            </button>
+            <div className="my-1 h-px bg-border" />
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => handleAddAssetsToTimeline(targetIds)}
+              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-foreground transition-colors hover:bg-accent cursor-pointer"
+            >
+              <ImagePlusIcon className="size-4 shrink-0 text-muted-foreground" />
+              <span>{useBatch ? `Add (${targetIds.length}) to timeline` : "Add to timeline"}</span>
+            </button>
+            <div className="my-1 h-px bg-border" />
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                if (multiSelectMode) {
+                  setMultiSelectMode(false);
+                  setSelectedAssetIds([]);
+                } else {
+                  setMultiSelectMode(true);
+                  setSelectedAssetIds([assetContextMenu.assetId]);
+                }
+                setAssetContextMenu(null);
+              }}
+              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-foreground transition-colors hover:bg-accent cursor-pointer"
+            >
+              <CheckSquareIcon className="size-4 shrink-0 text-muted-foreground" />
+              <span>{multiSelectMode ? "Exit multi-select" : "Select multiple"}</span>
+            </button>
+          </div>
+        );
+      })()}
     </aside>
+  );
+}
+
+function MediaAssetPreviewPopup({
+  asset,
+  top,
+  left,
+  onClose,
+  onAdd,
+}: {
+  asset: MediaAsset;
+  top: number;
+  left: number;
+  onClose: () => void;
+  onAdd: () => void;
+}) {
+  const popupRef = useRef<HTMLDivElement | null>(null);
+  const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null);
+  const [playing, setPlaying] = useState(asset.kind !== "image");
+  const [currentMs, setCurrentMs] = useState(0);
+  const [durationMs, setDurationMs] = useState(asset.durationMs);
+
+  const src = isTauriRuntime()
+    ? convertFileSrc(asset.previewPath ?? asset.path)
+    : asset.previewPath ?? asset.path;
+
+  useEffect(() => {
+    const onDown = (ev: MouseEvent) => {
+      if (popupRef.current && !popupRef.current.contains(ev.target as Node)) {
+        onClose();
+      }
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") onClose();
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [onClose]);
+
+  const togglePlay = () => {
+    const el = mediaRef.current;
+    if (!el) return;
+    if (el.paused) {
+      el.play().catch(() => {});
+      setPlaying(true);
+    } else {
+      el.pause();
+      setPlaying(false);
+    }
+  };
+
+  return (
+    <div
+      ref={popupRef}
+      style={{ top, left }}
+      className="fixed z-50 flex w-72 flex-col overflow-hidden rounded-xl border border-border bg-card p-2.5 text-foreground shadow-2xl"
+    >
+      {asset.kind === "image" ? (
+        <div className="relative flex max-h-96 items-center justify-center overflow-hidden rounded-lg bg-black">
+          <img
+            src={asset.thumbnailDataUrl ?? src}
+            alt={asset.name}
+            className="max-h-96 w-full object-contain"
+          />
+          <button
+            type="button"
+            aria-label="Close preview"
+            onClick={onClose}
+            className="absolute top-2 right-2 flex size-6 items-center justify-center rounded-full bg-black/60 text-white hover:bg-black/80 cursor-pointer"
+          >
+            <XIcon className="size-3.5" />
+          </button>
+        </div>
+      ) : asset.kind === "video" ? (
+        <div className="relative flex max-h-96 min-h-44 items-center justify-center overflow-hidden rounded-lg bg-black">
+          <video
+            ref={(el) => {
+              mediaRef.current = el;
+            }}
+            src={src}
+            poster={asset.thumbnailDataUrl ?? undefined}
+            autoPlay
+            playsInline
+            onClick={togglePlay}
+            onTimeUpdate={(e) => setCurrentMs(Math.round(e.currentTarget.currentTime * 1000))}
+            onLoadedMetadata={(e) => {
+              const d = e.currentTarget.duration;
+              if (Number.isFinite(d) && d > 0) setDurationMs(Math.round(d * 1000));
+            }}
+            onPlay={() => setPlaying(true)}
+            onPause={() => setPlaying(false)}
+            onEnded={() => setPlaying(false)}
+            className="max-h-96 w-full cursor-pointer object-contain"
+          />
+          <button
+            type="button"
+            aria-label="Close preview"
+            onClick={onClose}
+            className="absolute top-2 right-2 flex size-6 items-center justify-center rounded-full bg-black/60 text-white hover:bg-black/80 cursor-pointer"
+          >
+            <XIcon className="size-3.5" />
+          </button>
+          <div className="absolute inset-x-0 bottom-0 flex flex-col gap-1.5 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-2.5 pt-5 pb-2 text-white">
+            <input
+              type="range"
+              aria-label="Seek preview"
+              min={0}
+              max={Math.max(100, durationMs)}
+              value={Math.min(currentMs, durationMs)}
+              onChange={(e) => {
+                const ms = Number(e.target.value);
+                setCurrentMs(ms);
+                if (mediaRef.current) mediaRef.current.currentTime = ms / 1000;
+              }}
+              className="h-1 w-full cursor-pointer accent-primary"
+            />
+            <div className="flex items-center justify-between text-[11px]">
+              <button
+                type="button"
+                aria-label={playing ? "Pause preview" : "Play preview"}
+                onClick={togglePlay}
+                className="flex size-5 items-center justify-center rounded hover:bg-white/15 cursor-pointer"
+              >
+                {playing ? <PauseIcon className="size-3.5" /> : <PlayIcon className="size-3.5" />}
+              </button>
+              <span className="tabular-timecode text-white/90">
+                {formatTimecode(currentMs)} &nbsp; {formatTimecode(durationMs)}
+              </span>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="relative flex flex-col gap-2.5 rounded-lg bg-muted/60 p-3">
+          <audio
+            ref={(el) => {
+              mediaRef.current = el;
+            }}
+            src={src}
+            autoPlay
+            onTimeUpdate={(e) => setCurrentMs(Math.round(e.currentTarget.currentTime * 1000))}
+            onLoadedMetadata={(e) => {
+              const d = e.currentTarget.duration;
+              if (Number.isFinite(d) && d > 0) setDurationMs(Math.round(d * 1000));
+            }}
+            onPlay={() => setPlaying(true)}
+            onPause={() => setPlaying(false)}
+            onEnded={() => setPlaying(false)}
+          />
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 text-audio-waveform">
+              <FileAudioIcon className="size-5" />
+              <span className="text-xs font-medium text-foreground">Audio Preview</span>
+            </div>
+            <button
+              type="button"
+              aria-label="Close preview"
+              onClick={onClose}
+              className="flex size-5 items-center justify-center rounded-full text-muted-foreground hover:text-foreground cursor-pointer"
+            >
+              <XIcon className="size-3.5" />
+            </button>
+          </div>
+          <input
+            type="range"
+            aria-label="Seek audio preview"
+            min={0}
+            max={Math.max(100, durationMs)}
+            value={Math.min(currentMs, durationMs)}
+            onChange={(e) => {
+              const ms = Number(e.target.value);
+              setCurrentMs(ms);
+              if (mediaRef.current) mediaRef.current.currentTime = ms / 1000;
+            }}
+            className="h-1 w-full cursor-pointer accent-primary"
+          />
+          <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+            <button
+              type="button"
+              aria-label={playing ? "Pause preview" : "Play preview"}
+              onClick={togglePlay}
+              className="flex size-6 items-center justify-center rounded-full bg-card border border-border text-foreground hover:border-ring cursor-pointer"
+            >
+              {playing ? <PauseIcon className="size-3" /> : <PlayIcon className="size-3" />}
+            </button>
+            <span className="tabular-timecode">
+              {formatTimecode(currentMs)} / {formatTimecode(durationMs)}
+            </span>
+          </div>
+        </div>
+      )}
+
+      <div className="mt-2 flex items-center justify-between gap-2 px-0.5">
+        <span className="truncate text-xs text-muted-foreground" title={asset.name}>
+          {asset.name}
+        </span>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              size="icon-sm"
+              aria-label={`Add ${asset.name} to Timeline`}
+              onClick={() => {
+                onAdd();
+                onClose();
+              }}
+              className="size-6 shrink-0 rounded-full"
+            >
+              <PlusIcon className="size-3.5" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Add to Timeline</TooltipContent>
+        </Tooltip>
+      </div>
+    </div>
   );
 }

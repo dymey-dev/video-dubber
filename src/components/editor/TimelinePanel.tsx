@@ -548,6 +548,7 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
     const minDuration = 200;
     const isExtendable =
       clip.kind === "captions" ||
+      clip.kind === "effects" ||
       project.assets.find((a) => a.id === clip.assetId)?.kind === "image";
 
     const prevNeighborEnd =
@@ -956,13 +957,13 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
             <div className="w-24">
               <Slider
                 aria-label="Timeline zoom"
-                min={project.clips.length === 0 ? 0 : 15}
-                max={240}
+                min={0}
+                max={225}
                 step={5}
                 disabled={project.clips.length === 0}
-                value={[project.clips.length === 0 ? 0 : zoomPxPerSec]}
+                value={[project.clips.length === 0 ? 0 : Math.max(0, zoomPxPerSec - 15)]}
                 onValueChange={([v]) => {
-                  if (project.clips.length > 0) setZoomPxPerSec(v);
+                  if (project.clips.length > 0) setZoomPxPerSec(v + 15);
                 }}
               />
             </div>

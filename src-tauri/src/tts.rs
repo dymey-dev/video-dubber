@@ -43,7 +43,7 @@ fn trim_tts_silence_to_wav(raw_mp3: &str, out_wav: &str) -> bool {
             "-i",
             raw_mp3,
             "-af",
-            "silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.03,areverse,silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.05,areverse",
+            "silenceremove=start_periods=1:start_threshold=-65dB:start_silence=0.08:detection=rms,areverse,silenceremove=start_periods=1:start_threshold=-65dB:start_silence=0.12:detection=rms,areverse,afade=t=in:st=0:d=0.008",
             "-ar",
             "48000",
             "-ac",
@@ -81,11 +81,12 @@ fn trim_tts_silence_to_wav(raw_mp3: &str, out_wav: &str) -> bool {
 }
 
 fn time_stretch_wav_to_slot(in_wav: &str, out_wav: &str, raw_ms: i64, max_allowed_ms: i64) -> bool {
-    let speed = (raw_ms as f64 / max_allowed_ms as f64).clamp(0.85, 1.65);
-    let max_sec = (max_allowed_ms as f64) / 1000.0;
-    let fade_out_start = (max_sec - 0.020).max(0.0);
+    // Cap speed at 1.35x so speech stays natural and intelligible without cutting off trailing words.
+    let speed = (raw_ms as f64 / max_allowed_ms as f64).clamp(0.9, 1.35);
+    let stretched_sec = (raw_ms as f64 / speed / 1000.0).max(0.1);
+    let fade_out_start = (stretched_sec - 0.015).max(0.0);
     let filter = format!(
-        "{},afade=t=in:st=0:d=0.012,afade=t=out:st={:.3}:d=0.020",
+        "{},afade=t=in:st=0:d=0.010,afade=t=out:st={:.3}:d=0.015",
         build_atempo_chain(speed),
         fade_out_start
     );
@@ -99,8 +100,6 @@ fn time_stretch_wav_to_slot(in_wav: &str, out_wav: &str, raw_ms: i64, max_allowe
             in_wav,
             "-af",
             &filter,
-            "-t",
-            &format!("{:.3}", max_sec),
             "-ar",
             "48000",
             "-ac",

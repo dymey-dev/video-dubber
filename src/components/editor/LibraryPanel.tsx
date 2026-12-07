@@ -825,42 +825,55 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
                   <span className="text-[10px] text-muted-foreground">Drag to clip or track</span>
                 </div>
                 <div className="grid grid-cols-2 gap-2">
-                  <div
-                    onMouseDown={(e) => {
-                      if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
-                      e.preventDefault();
-                      startLibraryDrag(
-                        { kind: "effect", effectType: "blur", label: "Blur" },
-                        e.clientX,
-                        e.clientY
-                      );
-                    }}
-                    className="group relative flex select-none cursor-grab flex-col overflow-hidden rounded-lg border border-border/80 bg-card transition-colors hover:border-primary/60 active:cursor-grabbing"
-                  >
-                    <div className="relative flex h-16 items-center justify-center overflow-hidden bg-muted/60">
-                      <div className="absolute inset-0 bg-gradient-to-br from-primary/20 via-muted to-accent/20 blur-[3px]" />
-                      <SparklesIcon className="relative z-10 size-5 text-primary" />
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="icon-sm"
-                        className="absolute right-1.5 bottom-1.5 z-10 opacity-0 shadow-sm transition-opacity group-hover:opacity-100"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          addEffectClip("blur", 50);
-                        }}
-                        title="Add Blur effect clip"
-                      >
-                        <PlusIcon className="size-3.5" />
-                      </Button>
+                  {(
+                    [
+                      { id: "blur", label: "Blur", defaultVal: 50, badge: "50%" },
+                      { id: "pixelate", label: "Pixelate", defaultVal: 50, badge: "50%" },
+                      { id: "grayscale", label: "Grayscale", defaultVal: 100, badge: "100%" },
+                      { id: "sepia", label: "Sepia", defaultVal: 80, badge: "80%" },
+                      { id: "invert", label: "Invert", defaultVal: 100, badge: "100%" },
+                      { id: "vignette", label: "Vignette", defaultVal: 60, badge: "60%" },
+                      { id: "sharpen", label: "Sharpen", defaultVal: 50, badge: "50%" },
+                    ] as const
+                  ).map((fx) => (
+                    <div
+                      key={fx.id}
+                      onMouseDown={(e) => {
+                        if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
+                        e.preventDefault();
+                        startLibraryDrag(
+                          { kind: "effect", effectType: fx.id, label: fx.label },
+                          e.clientX,
+                          e.clientY
+                        );
+                      }}
+                      className="group relative flex select-none cursor-grab flex-col overflow-hidden rounded-lg border border-border/80 bg-card transition-colors hover:border-primary/60 active:cursor-grabbing"
+                    >
+                      <div className="relative flex h-16 items-center justify-center overflow-hidden bg-muted/60">
+                        <div className="absolute inset-0 bg-gradient-to-br from-primary/20 via-muted to-accent/20" />
+                        <SparklesIcon className="relative z-10 size-5 text-primary" />
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="icon-sm"
+                          className="absolute right-1.5 bottom-1.5 z-10 opacity-0 shadow-sm transition-opacity group-hover:opacity-100"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            addEffectClip(fx.id, fx.defaultVal);
+                          }}
+                          title={`Add ${fx.label} effect clip`}
+                        >
+                          <PlusIcon className="size-3.5" />
+                        </Button>
+                      </div>
+                      <div className="flex items-center justify-between px-2 py-1.5">
+                        <span className="text-xs font-medium text-foreground">{fx.label}</span>
+                        <Badge variant="outline" className="px-1 py-0 text-[9px]">
+                          {fx.badge}
+                        </Badge>
+                      </div>
                     </div>
-                    <div className="flex items-center justify-between px-2 py-1.5">
-                      <span className="text-xs font-medium text-foreground">Blur</span>
-                      <Badge variant="outline" className="px-1 py-0 text-[9px]">
-                        50%
-                      </Badge>
-                    </div>
-                  </div>
+                  ))}
                 </div>
               </div>
             </div>

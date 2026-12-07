@@ -1,17 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { writeTextFile } from "@tauri-apps/plugin-fs";
 import {
   CaptionsIcon,
   CheckCircle2Icon,
+  CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   DownloadIcon,
   FilmIcon,
+  FolderOpenIcon,
+  LayersIcon,
   Loader2Icon,
   MoreHorizontalIcon,
+  XCircleIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -41,7 +45,16 @@ interface ExportPopoverProps {
   children: React.ReactNode;
 }
 
-type ExportView = "menu" | "settings";
+type ExportView = "menu" | "settings" | "batch";
+
+interface BatchQueueItem {
+  id: string;
+  name: string;
+  selected: boolean;
+  status: "idle" | "queued" | "running" | "done" | "error";
+  percent: number;
+  error?: string;
+}
 
 function formatSrtTimestamp(ms: number): string {
   const clamped = Math.max(0, Math.round(ms));
@@ -55,7 +68,7 @@ function formatSrtTimestamp(ms: number): string {
 }
 
 export function ExportPopover({ children }: ExportPopoverProps) {
-  const { project } = useEditor();
+  const { project, previewStageSize, timelines, getTimelineProjects } = useEditor();
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<ExportView>("menu");
   const [moreOpen, setMoreOpen] = useState(false);
@@ -75,6 +88,10 @@ export function ExportPopover({ children }: ExportPopoverProps) {
   const [exportState, setExportState] = useState<"exporting" | "success" | "error">("exporting");
   const [exportErrorText, setExportErrorText] = useState<string | null>(null);
   const cancelRequestedRef = useRef(false);
+  const [batchDir, setBatchDir] = useState<string>("");
+  const [batchItems, setBatchItems] = useState<BatchQueueItem[]>([]);
+  const [isBatchRunning, setIsBatchRunning] = useState(false);
+  const batchCancelledRef = useRef(false);
   const [submitMessage, setSubmitMessage] = useState<{
     kind: "success" | "error";
     text: string;
@@ -112,6 +129,124 @@ export function ExportPopover({ children }: ExportPopoverProps) {
         .sort((a, b) => a.startMs - b.startMs),
     [project.clips]
   );
+
+  const initBatchQueue = () => {
+    const playable = timelines.filter((t) => t.hasPlayableMedia);
+    setBatchItems(
+      playable.map((t) => ({
+        id: t.id,
+        name: t.name,
+        selected: true,
+        status: "idle",
+        percent: 0,
+      }))
+    );
+  };
+
+  const handleBrowseBatchDir = async () => {
+    if (!isTauriRuntime()) return;
+    const chosen = await openDialog({ directory: true, multiple: false });
+    if (typeof chosen === "string" && chosen) {
+      setBatchDir(chosen);
+    }
+  };
+
+  const runBatchExport = async () => {
+    const targets = batchItems.filter((item) => item.selected);
+    if (targets.length === 0) return;
+    if (!isTauriRuntime()) {
+      setSubmitMessage({
+        kind: "error",
+        text: "Batch export requires the desktop app runtime.",
+      });
+      return;
+    }
+    let outDir = batchDir;
+    if (!outDir) {
+      const chosen = await openDialog({ directory: true, multiple: false });
+      if (typeof chosen !== "string" || !chosen) return;
+      outDir = chosen;
+      setBatchDir(chosen);
+    }
+
+    const allProjects = new Map(getTimelineProjects().map((p) => [p.id, p]));
+    const sep = outDir.includes("\\") ? "\\" : "/";
+    const cleanDir = outDir.replace(/[\\/]+$/, "");
+
+    batchCancelledRef.current = false;
+    setIsBatchRunning(true);
+    setSubmitMessage(null);
+    setBatchItems((prev) =>
+      prev.map((it) =>
+        it.selected ? { ...it, status: "queued", percent: 0, error: undefined } : it
+      )
+    );
+
+    let completedCount = 0;
+    for (const item of targets) {
+      if (batchCancelledRef.current) break;
+      const tlData = allProjects.get(item.id);
+      if (!tlData) continue;
+
+      const safeFile =
+        item.name
+          .trim()
+          .replace(/[<>:"/\\|?*]+/g, "_")
+          .replace(/\s+/g, " ") || item.id;
+      const outPath = `${cleanDir}${sep}${safeFile}.${format}`;
+
+      setBatchItems((prev) =>
+        prev.map((it) => (it.id === item.id ? { ...it, status: "running", percent: 0 } : it))
+      );
+
+      let unlisten: (() => void) | undefined;
+      try {
+        unlisten = await listen<{ percent: number }>("export-progress", (ev) => {
+          setBatchItems((prev) =>
+            prev.map((it) =>
+              it.id === item.id ? { ...it, percent: Math.round(ev.payload.percent) } : it
+            )
+          );
+        });
+        await commands.exportProject({
+          project: tlData.project,
+          outputPath: outPath,
+          settings: {
+            resolution: format === "gif" ? "720p" : resolution,
+            fps: Number(fps),
+            format,
+            quality,
+            burnCaptions,
+            previewWidth: previewStageSize.width,
+            previewHeight: previewStageSize.height,
+          },
+        });
+        completedCount += 1;
+        setBatchItems((prev) =>
+          prev.map((it) => (it.id === item.id ? { ...it, status: "done", percent: 100 } : it))
+        );
+      } catch (err) {
+        const appErr = normalizeAppError(err);
+        setBatchItems((prev) =>
+          prev.map((it) =>
+            it.id === item.id
+              ? { ...it, status: "error", error: appErr.details || appErr.message }
+              : it
+          )
+        );
+      } finally {
+        unlisten?.();
+      }
+    }
+
+    setIsBatchRunning(false);
+    if (!batchCancelledRef.current) {
+      setSubmitMessage({
+        kind: "success",
+        text: `Batch export finished (${completedCount}/${targets.length} timelines) in ${cleanDir}`,
+      });
+    }
+  };
 
   const handleOpenChange = (nextOpen: boolean) => {
     if (isExporting && !nextOpen) return;
@@ -167,6 +302,8 @@ export function ExportPopover({ children }: ExportPopoverProps) {
           format: targetFormat,
           quality,
           burnCaptions,
+          previewWidth: previewStageSize.width,
+          previewHeight: previewStageSize.height,
         },
       });
 
@@ -309,6 +446,29 @@ export function ExportPopover({ children }: ExportPopoverProps) {
               </button>
             </div>
 
+            <button
+              type="button"
+              disabled={isExporting || isBatchRunning}
+              onClick={() => {
+                setMoreOpen(false);
+                setCaptionsOpen(false);
+                initBatchQueue();
+                setView("batch");
+              }}
+              className="flex h-11 w-full items-center justify-between rounded-xl bg-muted/75 px-3 text-left transition-colors hover:bg-muted disabled:opacity-50 cursor-pointer"
+            >
+              <span className="flex items-center gap-2.5">
+                <span className="flex size-7 items-center justify-center rounded-lg bg-card text-foreground shadow-xs">
+                  <LayersIcon className="size-4" />
+                </span>
+                <span className="text-xs font-semibold">Batch Export Queue</span>
+              </span>
+              <span className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                <span>{timelines.filter((t) => t.hasPlayableMedia).length}</span>
+                <ChevronRightIcon className="size-4" />
+              </span>
+            </button>
+
             {/* Secondary floating menu for ... */}
             {moreOpen && (
               <div className="relative flex flex-col items-end">
@@ -383,7 +543,7 @@ export function ExportPopover({ children }: ExportPopoverProps) {
               </p>
             )}
           </div>
-        ) : (
+        ) : view === "settings" ? (
           <div className="flex flex-col gap-4">
             {/* Header */}
             <div className="flex items-center gap-2">
@@ -539,6 +699,143 @@ export function ExportPopover({ children }: ExportPopoverProps) {
               {isExporting && <Loader2Icon className="mr-1.5 size-3.5 animate-spin" />}
               {isExporting ? "Exporting..." : "Export"}
             </Button>
+          </div>
+        ) : (
+          <div className="flex flex-col gap-3">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                aria-label="Back to export menu"
+                disabled={isBatchRunning}
+                onClick={() => setView("menu")}
+                className="flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50 cursor-pointer"
+              >
+                <ChevronLeftIcon className="size-4" />
+              </button>
+              <span className="text-sm font-semibold">Batch Export Queue</span>
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <Label className="text-xs text-muted-foreground">Output folder</Label>
+              <div className="flex items-center gap-1.5">
+                <Input
+                  readOnly
+                  value={batchDir}
+                  placeholder="Choose destination folder..."
+                  className="h-8 flex-1 rounded-lg border-transparent bg-muted/70 text-xs"
+                />
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="icon-sm"
+                  aria-label="Browse output folder"
+                  disabled={isBatchRunning}
+                  onClick={() => void handleBrowseBatchDir()}
+                  className="size-8 shrink-0"
+                >
+                  <FolderOpenIcon className="size-3.5" />
+                </Button>
+              </div>
+            </div>
+
+            <div className="flex max-h-44 flex-col gap-1.5 overflow-y-auto pr-0.5">
+              {batchItems.length === 0 ? (
+                <p className="py-4 text-center text-xs text-muted-foreground">
+                  No timelines with playable media.
+                </p>
+              ) : (
+                batchItems.map((item) => (
+                  <div
+                    key={item.id}
+                    onClick={() => {
+                      if (isBatchRunning) return;
+                      setBatchItems((prev) =>
+                        prev.map((it) =>
+                          it.id === item.id ? { ...it, selected: !it.selected } : it
+                        )
+                      );
+                    }}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-2.5 py-2 text-xs cursor-pointer hover:bg-muted/70"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span
+                        className={
+                          item.selected
+                            ? "flex size-4 shrink-0 items-center justify-center rounded border border-primary bg-primary text-primary-foreground"
+                            : "flex size-4 shrink-0 items-center justify-center rounded border border-border bg-card text-transparent"
+                        }
+                      >
+                        <CheckIcon className="size-3" />
+                      </span>
+                      <span className="truncate font-medium">{item.name}</span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5 text-[11px]">
+                      {item.status === "queued" && (
+                        <span className="text-muted-foreground">Queued</span>
+                      )}
+                      {item.status === "running" && (
+                        <span className="flex items-center gap-1 text-primary tabular-timecode">
+                          <Loader2Icon className="size-3 animate-spin" />
+                          {item.percent}%
+                        </span>
+                      )}
+                      {item.status === "done" && (
+                        <CheckCircle2Icon className="size-3.5 text-emerald-500" />
+                      )}
+                      {item.status === "error" && (
+                        <span title={item.error}>
+                          <XCircleIcon className="size-3.5 text-destructive" />
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="flex items-center justify-between rounded-lg bg-muted/50 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+              <span>
+                {format.toUpperCase()} · {format === "gif" ? "720p" : resolution} · {fps}fps
+              </span>
+              <span>{burnCaptions ? "Burn captions" : "No captions"}</span>
+            </div>
+
+            {submitMessage && (
+              <p
+                className={
+                  submitMessage.kind === "success"
+                    ? "rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-700 dark:text-emerald-300 break-all"
+                    : "max-h-24 overflow-y-auto rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-[11px] text-destructive break-words"
+                }
+              >
+                {submitMessage.text}
+              </p>
+            )}
+
+            <div className="flex items-center gap-2">
+              {isBatchRunning ? (
+                <Button
+                  type="button"
+                  variant="destructive"
+                  onClick={() => {
+                    batchCancelledRef.current = true;
+                    void commands.cancelExport();
+                  }}
+                  className="h-9 w-full rounded-xl text-xs font-semibold"
+                >
+                  Cancel Queue
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  disabled={batchItems.filter((i) => i.selected).length === 0}
+                  onClick={() => void runBatchExport()}
+                  className="h-9 w-full rounded-xl text-xs font-semibold"
+                >
+                  Start Batch Export ({batchItems.filter((i) => i.selected).length})
+                </Button>
+              )}
+            </div>
           </div>
         )}
       </PopoverContent>

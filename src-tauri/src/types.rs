@@ -517,6 +517,10 @@ pub struct ExportSettings {
     pub quality: String,
     #[serde(default = "default_true")]
     pub burn_captions: bool,
+    #[serde(default)]
+    pub preview_width: Option<f64>,
+    #[serde(default)]
+    pub preview_height: Option<f64>,
 }
 
 fn default_true() -> bool {

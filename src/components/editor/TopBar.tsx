@@ -4,6 +4,7 @@ import {
   DownloadIcon,
   FilePlus2Icon,
   FolderOpenIcon,
+  LayersIcon,
   Redo2Icon,
   SaveIcon,
   ScissorsIcon,
@@ -35,6 +36,8 @@ export function TopBar() {
     canUndo,
     canRedo,
     hasPlayableMedia,
+    hasAnyPlayableMedia,
+    createTimeline,
   } = useEditor();
 
   const [draftName, setDraftName] = useState(project.name);
@@ -77,6 +80,10 @@ export function TopBar() {
               <DropdownMenuItem onClick={() => void newProject()}>
                 <FilePlus2Icon />
                 New Project
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={createTimeline}>
+                <LayersIcon />
+                New Timeline
               </DropdownMenuItem>
               <DropdownMenuItem onClick={() => void openProject()}>
                 <FolderOpenIcon />
@@ -156,7 +163,7 @@ export function TopBar() {
                   variant="default"
                   size="sm"
                   className="h-7 px-3 text-xs font-medium"
-                  disabled={!hasPlayableMedia}
+                  disabled={!hasPlayableMedia && !hasAnyPlayableMedia}
                 >
                   <DownloadIcon data-icon="inline-start" />
                   Export

@@ -9,9 +9,12 @@ import {
   CropIcon,
   FilmIcon,
   FlipHorizontal2Icon,
+  LayersIcon,
   Loader2Icon,
   MagnetIcon,
+  MoveHorizontalIcon,
   MusicIcon,
+  PlusIcon,
   RefreshCwIcon,
   RotateCcwIcon,
   ScissorsIcon,
@@ -19,6 +22,7 @@ import {
   Trash2Icon,
   Volume2Icon,
   VolumeXIcon,
+  XIcon,
   ZoomInIcon,
   ZoomOutIcon,
 } from "lucide-react";
@@ -26,6 +30,13 @@ import type { TimelineClip } from "@/bindings/TimelineClip";
 import type { TimelineTrack } from "@/bindings/TimelineTrack";
 import { CropDialog } from "@/components/editor/CropDialog";
 import { Button } from "@/components/ui/button";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -147,6 +158,7 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
     selectedClip,
     zoomPxPerSec,
     snapEnabled,
+    showCaptionsOnPreview,
     totalDurationMs,
     setCurrentTimeMs,
     selectClip,
@@ -154,11 +166,13 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
     toggleClipSelection,
     setZoomPxPerSec,
     setSnapEnabled,
+    setShowCaptionsOnPreview,
     addAssetToTimeline,
     addEffectClip,
     libraryDrag,
     moveClip,
     trimClip,
+    fitClipToTimeline,
     splitClipAtPlayhead,
     deleteClip,
     deleteClips,
@@ -174,7 +188,21 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
     reverseProgress,
     updateClipProps,
     updateTrack,
+    voiceProfiles,
+    generateCaptionTts,
+    ttsGenerating,
+    ttsProgress,
+    timelines,
+    activeTimelineId,
+    createTimeline,
+    switchTimeline,
+    closeTimeline,
+    renameTimeline,
   } = useEditor();
+
+  const [speechScope, setSpeechScope] = useState<"current" | "all">("current");
+  const [editingTimelineId, setEditingTimelineId] = useState<string | null>(null);
+  const [editingTimelineName, setEditingTimelineName] = useState("");
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const tracksContainerRef = useRef<HTMLDivElement | null>(null);
@@ -690,7 +718,7 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
           Boolean(el.dataset.dropClipId) &&
           el.dataset.dropClipKind === "video"
       );
-      if (clipEl?.dataset.dropClipId) {
+      if (clipEl?.dataset.dropClipId && payload.effectType === "blur") {
         updateClipProps(clipEl.dataset.dropClipId, { videoProps: { blur: 50 } });
         selectClip(clipEl.dataset.dropClipId);
         return;
@@ -824,6 +852,84 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
         className="absolute -top-1 right-0 left-0 z-30 h-2 cursor-ns-resize hover:bg-ring/30"
       />
 
+      {/* Timeline Tabs */}
+      <div className="flex h-8 shrink-0 items-center gap-1 overflow-x-auto border-b border-border bg-muted/35 px-2">
+        {timelines.map((tl) => {
+          const isActive = tl.id === activeTimelineId;
+          const isEditing = editingTimelineId === tl.id;
+          return (
+            <div
+              key={tl.id}
+              onClick={() => switchTimeline(tl.id)}
+              onDoubleClick={() => {
+                setEditingTimelineId(tl.id);
+                setEditingTimelineName(tl.name);
+              }}
+              className={cn(
+                "group flex h-6.5 max-w-44 shrink-0 items-center gap-1.5 rounded-t-md border px-2.5 text-[11px] font-medium transition-colors cursor-pointer",
+                isActive
+                  ? "border-border border-b-card bg-card text-foreground shadow-2xs"
+                  : "border-transparent bg-transparent text-muted-foreground hover:bg-muted/70 hover:text-foreground"
+              )}
+            >
+              <LayersIcon className="size-3 shrink-0 opacity-70" />
+              {isEditing ? (
+                <input
+                  autoFocus
+                  value={editingTimelineName}
+                  onChange={(e) => setEditingTimelineName(e.target.value)}
+                  onBlur={() => {
+                    renameTimeline(tl.id, editingTimelineName);
+                    setEditingTimelineId(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      renameTimeline(tl.id, editingTimelineName);
+                      setEditingTimelineId(null);
+                    } else if (e.key === "Escape") {
+                      setEditingTimelineId(null);
+                    }
+                  }}
+                  onClick={(e) => e.stopPropagation()}
+                  className="w-24 bg-transparent text-[11px] outline-none"
+                />
+              ) : (
+                <span className="truncate">{tl.name}</span>
+              )}
+              {timelines.length > 1 && (
+                <button
+                  type="button"
+                  aria-label={`Close ${tl.name}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    closeTimeline(tl.id);
+                  }}
+                  className="ml-0.5 rounded p-0.5 text-muted-foreground opacity-0 transition-opacity hover:bg-muted hover:text-foreground group-hover:opacity-100 cursor-pointer"
+                >
+                  <XIcon className="size-3" />
+                </button>
+              )}
+            </div>
+          );
+        })}
+
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label="New timeline"
+              onClick={createTimeline}
+              className="size-6 shrink-0"
+            >
+              <PlusIcon className="size-3.5" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>New timeline</TooltipContent>
+        </Tooltip>
+      </div>
+
       {/* Timeline toolbar */}
       <div className="flex h-9 shrink-0 items-center justify-between border-b border-border px-3">
         <div className="flex items-center gap-1.5">
@@ -920,6 +1026,139 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
                 </TooltipTrigger>
                 <TooltipContent>Flip horizontal</TooltipContent>
               </Tooltip>
+
+              {isSelectedImage && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label="Fit to timeline"
+                      onClick={() => fitClipToTimeline(selectedClip.id)}
+                    >
+                      <MoveHorizontalIcon className="size-3.5" />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>Fit to timeline</TooltipContent>
+                </Tooltip>
+              )}
+            </>
+          )}
+
+          {selectedClip?.kind === "effects" && (
+            <>
+              <div className="mx-1 h-4 w-px bg-border" />
+
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    aria-label="Fit to timeline"
+                    onClick={() => fitClipToTimeline(selectedClip.id)}
+                  >
+                    <MoveHorizontalIcon className="size-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>Fit to timeline</TooltipContent>
+              </Tooltip>
+            </>
+          )}
+
+          {selectedClip?.kind === "captions" && !selectedClip.captionProps?.isText && (
+            <>
+              <div className="mx-1 h-4 w-px bg-border" />
+
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant={showCaptionsOnPreview ? "secondary" : "ghost"}
+                    size="icon-sm"
+                    aria-label={
+                      showCaptionsOnPreview
+                        ? "Hide captions on preview"
+                        : "Show captions on preview"
+                    }
+                    aria-pressed={showCaptionsOnPreview}
+                    onClick={() => setShowCaptionsOnPreview(!showCaptionsOnPreview)}
+                  >
+                    <CaptionsIcon
+                      className={cn("size-3.5", !showCaptionsOnPreview && "opacity-45")}
+                    />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>
+                  {showCaptionsOnPreview
+                    ? "Hide captions on preview"
+                    : "Show captions on preview"}
+                </TooltipContent>
+              </Tooltip>
+
+              <div className="mx-1 h-4 w-px bg-border" />
+
+              <div className="flex items-center gap-1">
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      className="h-7 gap-1.5 px-2 text-[11px]"
+                      disabled={ttsGenerating}
+                      onClick={() => {
+                        const activeProfile =
+                          voiceProfiles.find(
+                            (p) => p.id === selectedClip.captionProps?.voiceProfileId
+                          ) ?? voiceProfiles[0];
+                        const voice = activeProfile?.voiceShortName ?? "km-KH-PisethNeural";
+                        const targetIds =
+                          speechScope === "all"
+                            ? project.clips
+                                .filter((c) => c.kind === "captions" && !c.captionProps?.isText)
+                                .sort((a, b) => a.startMs - b.startMs)
+                                .map((c) => c.id)
+                            : [selectedClip.id];
+                        if (targetIds.length === 0) return;
+                        void generateCaptionTts(targetIds, voice, false, true);
+                      }}
+                    >
+                      {ttsGenerating ? (
+                        <Loader2Icon className="size-3.5 animate-spin" />
+                      ) : (
+                        <AudioLinesIcon className="size-3.5" />
+                      )}
+                      <span>
+                        {ttsGenerating
+                          ? ttsProgress && ttsProgress.total > 1
+                            ? `${ttsProgress.completed}/${ttsProgress.total}`
+                            : "Generating..."
+                          : "Speech"}
+                      </span>
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    {speechScope === "all"
+                      ? "Generate speech for all captions"
+                      : "Generate speech for selected caption"}
+                  </TooltipContent>
+                </Tooltip>
+
+                <Select
+                  value={speechScope}
+                  onValueChange={(v) => setSpeechScope(v as "current" | "all")}
+                  disabled={ttsGenerating}
+                >
+                  <SelectTrigger
+                    aria-label="Speech generation scope"
+                    className="h-7 w-22 px-2 text-[11px]"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="current">Current</SelectItem>
+                    <SelectItem value="all">All</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
             </>
           )}
         </div>

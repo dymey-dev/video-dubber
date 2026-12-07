@@ -228,6 +228,8 @@ export function PreviewCanvas() {
     hasPlayableMedia,
     totalDurationMs,
     reverseProgress,
+    showCaptionsOnPreview,
+    setPreviewStageSize,
     setAspectRatio,
     setCurrentTimeMs,
     togglePlayback,
@@ -244,6 +246,7 @@ export function PreviewCanvas() {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const videoRefs = useRef<Map<string, HTMLVideoElement>>(new Map());
+  const pendingVideoSeekRef = useRef<Map<string, number>>(new Map());
   const timecodeRef = useRef<HTMLSpanElement | null>(null);
   const [stageSize, setStageSize] = useState<{ width: number; height: number }>({
     width: 220,
@@ -305,14 +308,16 @@ export function PreviewCanvas() {
         height = availH;
         width = height * targetRatio;
       }
-      setStageSize({ width: Math.floor(width), height: Math.floor(height) });
+      const nextSize = { width: Math.floor(width), height: Math.floor(height) };
+      setStageSize(nextSize);
+      setPreviewStageSize(nextSize);
     };
 
     computeSize();
     const observer = new ResizeObserver(computeSize);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [targetRatio]);
+  }, [targetRatio, setPreviewStageSize]);
 
   const activeVideoClips = useMemo(() => {
     const byId = new Map(project.clips.map((c) => [c.id, c]));
@@ -402,7 +407,12 @@ export function PreviewCanvas() {
         const driftTolerance = isPlaying ? 0.35 : 0.04;
 
         if (Math.abs(vid.currentTime - desiredSec) > driftTolerance) {
-          vid.currentTime = desiredSec;
+          if (vid.seeking) {
+            pendingVideoSeekRef.current.set(nextVideo.id, desiredSec);
+          } else {
+            pendingVideoSeekRef.current.delete(nextVideo.id);
+            vid.currentTime = desiredSec;
+          }
         }
       }
     };
@@ -724,7 +734,7 @@ export function PreviewCanvas() {
                       src={videoPlaySrc}
                       poster={layerAsset.thumbnailDataUrl ?? undefined}
                       playsInline
-                      preload="auto"
+                      preload="metadata"
                       onLoadedMetadata={(e) => {
                         const vid = e.currentTarget;
                         if (vid.videoWidth > 0 && vid.videoHeight > 0) {
@@ -745,6 +755,16 @@ export function PreviewCanvas() {
                         }
                         if (isPlaying && vid.paused) {
                           vid.play().catch(() => {});
+                        }
+                      }}
+                      onSeeked={(e) => {
+                        const pending = pendingVideoSeekRef.current.get(layerClip.id);
+                        if (pending !== undefined) {
+                          pendingVideoSeekRef.current.delete(layerClip.id);
+                          const vid = e.currentTarget;
+                          if (Math.abs(vid.currentTime - pending) > 0.04) {
+                            vid.currentTime = pending;
+                          }
                         }
                       }}
                       onError={() => setVideoErrorAssetId(layerAsset.id)}
@@ -775,14 +795,53 @@ export function PreviewCanvas() {
                 </div>
               )}
 
-              {/* Standalone effect overlays (e.g. Blur) */}
+              {/* Standalone effect overlays (Blur, Pixelate, Grayscale, Sepia, Invert, Vignette, Sharpen) */}
               {activeEffectClips.map((effClip) => {
                 const ep = effClip.effectProps;
-                if (!ep || ep.effectType !== "blur" || ep.blur <= 0) return null;
+                if (!ep || ep.blur <= 0) return null;
+                const intensity = clamp(ep.blur, 0, 100);
                 const stageShort = Math.min(stageSize.width, stageSize.height);
-                const blurPx = (clamp(ep.blur, 0, 100) / 100) * 22 * (stageShort / 720);
-                if (blurPx <= 0.05) return null;
-                const blurCss = `blur(${blurPx.toFixed(1)}px)`;
+                const overlayStyle: React.CSSProperties = {};
+                if (ep.effectType === "blur") {
+                  const blurPx = (intensity / 100) * 22 * (stageShort / 720);
+                  if (blurPx <= 0.05) return null;
+                  const f = `blur(${blurPx.toFixed(1)}px)`;
+                  overlayStyle.backdropFilter = f;
+                  overlayStyle.WebkitBackdropFilter = f;
+                } else if (ep.effectType === "pixelate") {
+                  const blurPx = (intensity / 100) * 14 * (stageShort / 720);
+                  const f = `blur(${Math.max(1.5, blurPx).toFixed(1)}px) contrast(1.12)`;
+                  overlayStyle.backdropFilter = f;
+                  overlayStyle.WebkitBackdropFilter = f;
+                  overlayStyle.backgroundImage =
+                    "linear-gradient(to right, rgba(255,255,255,0.06) 1px, transparent 1px), linear-gradient(to bottom, rgba(255,255,255,0.06) 1px, transparent 1px)";
+                  const cell = Math.max(4, Math.round((intensity / 100) * 18));
+                  overlayStyle.backgroundSize = `${cell}px ${cell}px`;
+                } else if (ep.effectType === "grayscale") {
+                  const f = `grayscale(${(intensity / 100).toFixed(2)})`;
+                  overlayStyle.backdropFilter = f;
+                  overlayStyle.WebkitBackdropFilter = f;
+                } else if (ep.effectType === "sepia") {
+                  const f = `sepia(${(intensity / 100).toFixed(2)})`;
+                  overlayStyle.backdropFilter = f;
+                  overlayStyle.WebkitBackdropFilter = f;
+                } else if (ep.effectType === "invert") {
+                  const f = `invert(${(intensity / 100).toFixed(2)})`;
+                  overlayStyle.backdropFilter = f;
+                  overlayStyle.WebkitBackdropFilter = f;
+                } else if (ep.effectType === "vignette") {
+                  const alpha = (intensity / 100) * 0.85;
+                  overlayStyle.background = `radial-gradient(circle, rgba(0,0,0,0) 35%, rgba(0,0,0,${alpha.toFixed(
+                    2
+                  )}) 100%)`;
+                } else if (ep.effectType === "sharpen") {
+                  const c = 1 + (intensity / 100) * 0.25;
+                  const f = `contrast(${c.toFixed(2)}) saturate(1.06)`;
+                  overlayStyle.backdropFilter = f;
+                  overlayStyle.WebkitBackdropFilter = f;
+                } else {
+                  return null;
+                }
                 const maskCss = buildVideoMaskCss(ep, stageSize.width, stageSize.height);
                 const isEffSelected = selectedClipId === effClip.id;
                 const box =
@@ -897,8 +956,7 @@ export function PreviewCanvas() {
                   <div key={effClip.id} className="pointer-events-none absolute inset-0">
                     <div
                       style={{
-                        backdropFilter: blurCss,
-                        WebkitBackdropFilter: blurCss,
+                        ...overlayStyle,
                         ...maskCss,
                       }}
                       className="pointer-events-none absolute inset-0"
@@ -933,6 +991,7 @@ export function PreviewCanvas() {
               {activeCaptionClips.map((capClip) => {
                 const capProps = capClip.captionProps;
                 if (!capProps) return null;
+                if (!showCaptionsOnPreview && !capProps.isText) return null;
                 const isCapSelected = selectedClipId === capClip.id;
                 const isCapEditing = editingCaptionId === capClip.id;
                 const isMenuOpen = captionMenuOpenId === capClip.id;

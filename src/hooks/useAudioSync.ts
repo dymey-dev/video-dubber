@@ -37,12 +37,17 @@ export function useAudioSync() {
       if (!activeIds.has(id)) {
         entry.el.pause();
         entry.el.src = "";
+        entry.gain.disconnect();
+        entry.filter.disconnect();
+        entry.delay.disconnect();
+        entry.delayGain.disconnect();
         nodesRef.current.delete(id);
       }
     }
 
+    const assetMap = new Map(project.assets.map((a) => [a.id, a]));
     for (const clip of audioClips) {
-      const asset = project.assets.find((a) => a.id === clip.assetId);
+      const asset = clip.assetId ? assetMap.get(clip.assetId) : undefined;
       if (!asset) continue;
       const existing = nodesRef.current.get(clip.id);
       if (existing && existing.assetPath === asset.path) continue;
@@ -50,11 +55,15 @@ export function useAudioSync() {
       if (existing) {
         existing.el.pause();
         existing.el.src = "";
+        existing.gain.disconnect();
+        existing.filter.disconnect();
+        existing.delay.disconnect();
+        existing.delayGain.disconnect();
         nodesRef.current.delete(clip.id);
       }
 
       const el = new Audio();
-      el.preload = "auto";
+      el.preload = "metadata";
       el.crossOrigin = "anonymous";
       el.src = isTauriRuntime() ? convertFileSrc(asset.path) : asset.path;
 
@@ -169,10 +178,10 @@ export function useAudioSync() {
           entry.filter.Q.value = 4.5;
           entry.delay.delayTime.value = 0.015;
           entry.delayGain.gain.value = 0.45;
-        } else if (vc === "telephone") {
+        } else if (vc === "telephone" || vc === "megaphone") {
           entry.filter.type = "bandpass";
-          entry.filter.frequency.value = 1450;
-          entry.filter.Q.value = 1.6;
+          entry.filter.frequency.value = vc === "megaphone" ? 1600 : 1450;
+          entry.filter.Q.value = vc === "megaphone" ? 1.9 : 1.6;
           entry.delayGain.gain.value = 0;
         } else {
           entry.filter.type = "allpass";
@@ -180,12 +189,11 @@ export function useAudioSync() {
           entry.delayGain.gain.value = 0;
         }
 
-        const driftTolerance = isPlaying ? 0.35 : 0.05;
-        if (Math.abs(entry.el.currentTime - desiredSec) > driftTolerance) {
-          entry.el.currentTime = desiredSec;
-        }
-
         if (isPlaying) {
+          const driftTolerance = 0.35;
+          if (!entry.el.seeking && Math.abs(entry.el.currentTime - desiredSec) > driftTolerance) {
+            entry.el.currentTime = desiredSec;
+          }
           if (entry.el.paused) {
             entry.el.play().catch(() => {});
           }

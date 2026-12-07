@@ -74,19 +74,19 @@ const FONT_FAMILIES = [
 const FONT_SIZES = [8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 42, 48, 56, 64, 72];
 
 const VOICE_CHANGER_PRESETS: { id: string; label: string }[] = [
-  { id: "autotune", label: "Autotune" },
-  { id: "valley", label: "Valley" },
-  { id: "3d-surround", label: "3D Surround Sound" },
+  { id: "deep", label: "Deep" },
+  { id: "low", label: "Low" },
+  { id: "high", label: "High" },
   { id: "teenager", label: "Teenager" },
-  { id: "energetic", label: "Energetic" },
   { id: "sweet", label: "Sweet" },
   { id: "elf", label: "Elf" },
-  { id: "deep", label: "Deep" },
-  { id: "high", label: "High" },
-  { id: "low", label: "Low" },
+  { id: "energetic", label: "Energetic" },
   { id: "robot", label: "Robot" },
   { id: "echo", label: "Echo" },
+  { id: "valley", label: "Valley" },
   { id: "telephone", label: "Telephone" },
+  { id: "megaphone", label: "Megaphone" },
+  { id: "3d-surround", label: "3D Surround Sound" },
 ];
 
 function InspectorSection({
@@ -2791,7 +2791,9 @@ function EffectInspector({
         </div>
 
         <div className="flex flex-col gap-2">
-          <Label className="text-xs text-muted-foreground">Blur</Label>
+          <Label className="text-xs text-muted-foreground capitalize">
+            {ep.effectType || "Intensity"}
+          </Label>
           <div className="flex items-center gap-3">
             <Slider
               aria-label="Effect blur"
@@ -2846,7 +2848,8 @@ function EffectInspector({
 }
 
 export function InspectorPanel({ width, collapsed, onToggleCollapse }: InspectorPanelProps) {
-  const { project, selectedClip, selectClip, updateClipProps } = useEditor();
+  const { project, selectedClip, selectedClipIds, selectClip, updateClipProps, updateClipsProps } =
+    useEditor();
 
   if (collapsed) {
     return null;
@@ -3005,83 +3008,126 @@ export function InspectorPanel({ width, collapsed, onToggleCollapse }: Inspector
                 </TabsContent>
 
                 <TabsContent value="voice-changer" className="mt-0 flex flex-col">
-                  <div className="flex items-center justify-between border-b border-border px-3 py-2.5">
-                    <span className="text-xs font-semibold text-foreground">Voice changer</span>
-                    <button
-                      type="button"
-                      aria-label="Reset voice changer"
-                      onClick={() =>
-                        updateClipProps(selectedClip.id, {
-                          audioProps: { voiceChanger: null },
-                        })
-                      }
-                      className="text-muted-foreground hover:text-foreground cursor-pointer"
-                    >
-                      <XIcon className="size-3.5" />
-                    </button>
-                  </div>
+                  {(() => {
+                    const selectedAudioIds = selectedClipIds.filter((id) => {
+                      const c = project.clips.find((x) => x.id === id);
+                      return Boolean(c && (c.kind === "audio" || (c.kind === "video" && c.audioProps)));
+                    });
+                    const targetIds =
+                      selectedAudioIds.length > 1 ? selectedAudioIds : [selectedClip.id];
+                    const allAudioIds = project.clips
+                      .filter((c) => c.kind === "audio")
+                      .map((c) => c.id);
 
-                  <div className="flex flex-col gap-1.5 p-3">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        updateClipProps(selectedClip.id, {
-                          audioProps: { voiceChanger: null },
-                        })
-                      }
-                      className={cn(
-                        "flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-xs font-medium transition-colors cursor-pointer",
-                        !selectedClip.audioProps.voiceChanger
-                          ? "border-primary bg-primary/10 text-foreground"
-                          : "border-border bg-muted/40 text-muted-foreground hover:bg-muted hover:text-foreground"
-                      )}
-                    >
-                      <BanIcon className="size-4 shrink-0" />
-                      <span>None</span>
-                    </button>
+                    return (
+                      <>
+                        <div className="flex items-center justify-between border-b border-border px-3 py-2.5">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-xs font-semibold text-foreground">
+                              Voice changer
+                            </span>
+                            {targetIds.length > 1 && (
+                              <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+                                {targetIds.length} selected
+                              </Badge>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2">
+                            {allAudioIds.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateClipsProps(allAudioIds, {
+                                    audioProps: {
+                                      voiceChanger: selectedClip.audioProps?.voiceChanger ?? null,
+                                    },
+                                  })
+                                }
+                                className="text-[11px] font-medium text-primary hover:underline cursor-pointer"
+                              >
+                                Apply to all
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              aria-label="Reset voice changer"
+                              onClick={() =>
+                                updateClipsProps(targetIds, {
+                                  audioProps: { voiceChanger: null },
+                                })
+                              }
+                              className="text-muted-foreground hover:text-foreground cursor-pointer"
+                            >
+                              <XIcon className="size-3.5" />
+                            </button>
+                          </div>
+                        </div>
 
-                    <div className="mt-1 flex flex-col gap-1">
-                      {VOICE_CHANGER_PRESETS.map((preset) => {
-                        const isActive = selectedClip.audioProps?.voiceChanger === preset.id;
-                        return (
-                          <div
-                            key={preset.id}
+                        <div className="flex flex-col gap-1.5 p-3">
+                          <button
+                            type="button"
                             onClick={() =>
-                              updateClipProps(selectedClip.id, {
-                                audioProps: { voiceChanger: preset.id },
+                              updateClipsProps(targetIds, {
+                                audioProps: { voiceChanger: null },
                               })
                             }
                             className={cn(
-                              "flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors cursor-pointer",
-                              isActive
-                                ? "border-primary/70 bg-muted font-medium text-foreground"
-                                : "border-transparent bg-transparent text-foreground/90 hover:bg-muted/60"
+                              "flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-xs font-medium transition-colors cursor-pointer",
+                              !selectedClip.audioProps?.voiceChanger
+                                ? "border-primary bg-primary/10 text-foreground"
+                                : "border-border bg-muted/40 text-muted-foreground hover:bg-muted hover:text-foreground"
                             )}
                           >
-                            <span className="truncate">{preset.label}</span>
-                            <button
-                              type="button"
-                              aria-label={`Apply and preview ${preset.label}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                updateClipProps(selectedClip.id, {
-                                  audioProps: { voiceChanger: preset.id },
-                                });
-                              }}
-                              className={cn(
-                                "flex size-6 shrink-0 items-center justify-center rounded-full border transition-colors cursor-pointer",
-                                isActive
-                                  ? "border-primary/60 bg-primary/15 text-primary"
-                                  : "border-border/70 bg-muted/70 text-muted-foreground hover:text-foreground"
-                              )}
-                            >
-                              <HeadphonesIcon className="size-3.5" />
-                            </button>
+                            <BanIcon className="size-4 shrink-0" />
+                            <span>None</span>
+                          </button>
+
+                          <div className="mt-1 flex flex-col gap-1">
+                            {VOICE_CHANGER_PRESETS.map((preset) => {
+                              const isActive =
+                                selectedClip.audioProps?.voiceChanger === preset.id;
+                              return (
+                                <div
+                                  key={preset.id}
+                                  onClick={() =>
+                                    updateClipsProps(targetIds, {
+                                      audioProps: { voiceChanger: preset.id },
+                                    })
+                                  }
+                                  className={cn(
+                                    "flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors cursor-pointer",
+                                    isActive
+                                      ? "border-primary/70 bg-muted font-medium text-foreground"
+                                      : "border-transparent bg-transparent text-foreground/90 hover:bg-muted/60"
+                                  )}
+                                >
+                                  <span className="truncate">{preset.label}</span>
+                                  <button
+                                    type="button"
+                                    aria-label={`Apply and preview ${preset.label}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      updateClipsProps(targetIds, {
+                                        audioProps: { voiceChanger: preset.id },
+                                      });
+                                    }}
+                                    className={cn(
+                                      "flex size-6 shrink-0 items-center justify-center rounded-full border transition-colors cursor-pointer",
+                                      isActive
+                                        ? "border-primary/60 bg-primary/15 text-primary"
+                                        : "border-border/70 bg-muted/70 text-muted-foreground hover:text-foreground"
+                                    )}
+                                  >
+                                    <HeadphonesIcon className="size-3.5" />
+                                  </button>
+                                </div>
+                              );
+                            })}
                           </div>
-                        );
-                      })}
-                    </div>
-                  </div>
+                        </div>
+                      </>
+                    );
+                  })()}
                 </TabsContent>
 
                 <TabsContent value="speed" className="mt-0 flex flex-col">

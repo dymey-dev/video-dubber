@@ -1,8 +1,8 @@
 use crate::error::{AppError, ErrorCode};
 use crate::media::resolve_binary;
 use crate::types::{
-    AspectRatio, CaptionAlignment, CaptionClipProps, ExportRequest, ExportStatusResponse,
-    MediaKind, TimelineClip, TrackKind,
+    AspectRatio, AudioClipProps, CaptionAlignment, CaptionClipProps, EffectClipProps,
+    ExportRequest, ExportStatusResponse, MediaKind, TimelineClip, TrackKind,
 };
 use crate::validation::validate_project;
 use serde::Serialize;
@@ -111,6 +111,8 @@ fn build_ass_subtitles(
     out_w: u32,
     out_h: u32,
     coord_scale: f64,
+    pos_scale_x: f64,
+    pos_scale_y: f64,
 ) -> String {
     let mut ass = String::new();
     let _ = writeln!(ass, "[Script Info]");
@@ -127,6 +129,10 @@ fn build_ass_subtitles(
     let _ = writeln!(
         ass,
         "Style: Default,Inter,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,24,24,36,1"
+    );
+    let _ = writeln!(
+        ass,
+        "Style: OpaqueBox,Inter,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,3,8,0,2,24,24,36,1"
     );
     let _ = writeln!(ass);
     let _ = writeln!(ass, "[Events]");
@@ -151,13 +157,27 @@ fn build_ass_subtitles(
             continue;
         }
 
+        let has_box = cp
+            .background_color
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && cp.background_opacity > 0.5;
+        let style_name = if has_box { "OpaqueBox" } else { "Default" };
         let start = format_ass_time(clip.start_ms);
         let end = format_ass_time(clip.start_ms + clip.duration_ms);
-        let tags = build_ass_override_tags(cp, out_w, out_h, coord_scale, default_margin_v);
+        let tags = build_ass_override_tags(
+            cp,
+            out_w,
+            out_h,
+            coord_scale,
+            pos_scale_x,
+            pos_scale_y,
+            default_margin_v,
+        );
         let _ = writeln!(
             ass,
-            "Dialogue: {},{},{},Default,,0,0,0,,{{{}}}{}",
-            idx, start, end, tags, escaped
+            "Dialogue: {},{},{},{},,0,0,0,,{{{}}}{}",
+            idx, start, end, style_name, tags, escaped
         );
     }
 
@@ -169,15 +189,23 @@ fn build_ass_override_tags(
     out_w: u32,
     out_h: u32,
     coord_scale: f64,
+    pos_scale_x: f64,
+    pos_scale_y: f64,
     default_margin_v: f64,
 ) -> String {
     let mut tags = String::new();
 
-    let align_num = match cp.alignment {
-        CaptionAlignment::Left => 1,
-        CaptionAlignment::Center => 2,
-        CaptionAlignment::Right => 3,
+    let col_offset = match cp.alignment {
+        CaptionAlignment::Left => 0,
+        CaptionAlignment::Center => 1,
+        CaptionAlignment::Right => 2,
     };
+    let row_base = match cp.vertical_alignment.as_deref() {
+        Some("top") => 7,
+        Some("middle") => 4,
+        _ => 1,
+    };
+    let align_num = row_base + col_offset;
     let _ = write!(tags, "\\an{}", align_num);
 
     let font_name = if cp.font_family.trim().is_empty() {
@@ -187,6 +215,9 @@ fn build_ass_override_tags(
     };
     let font_size = ((cp.font_size as f64) * coord_scale).max(12.0).round() as u32;
     let _ = write!(tags, "\\fn{}\\fs{}", font_name, font_size);
+    if cp.letter_spacing.abs() > 0.1 {
+        let _ = write!(tags, "\\fsp{:.1}", cp.letter_spacing * coord_scale);
+    }
     let _ = write!(
         tags,
         "\\b{}\\i{}\\u{}",
@@ -198,31 +229,37 @@ fn build_ass_override_tags(
     let primary = hex_to_ass_color(&cp.fill_color, cp.opacity);
     let _ = write!(tags, "\\1c{}", primary);
 
-    if let Some(stroke) = cp.stroke_color.as_deref().filter(|s| !s.trim().is_empty()) {
-        let outline_col = hex_to_ass_color(stroke, cp.opacity);
-        let outline_w = (cp.stroke_width as f64) * coord_scale * 0.6;
-        let _ = write!(tags, "\\3c{}\\bord{:.1}", outline_col, outline_w);
-    } else {
-        let _ = write!(tags, "\\bord0");
-    }
+    let has_box = cp
+        .background_color
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        && cp.background_opacity > 0.5;
 
-    if let Some(bg) = cp.background_color.as_deref().filter(|s| !s.trim().is_empty()) {
-        if cp.background_opacity > 0.5 {
-            let bg_col = hex_to_ass_color(bg, cp.background_opacity);
-            let _ = write!(tags, "\\4c{}\\shad{:.1}", bg_col, 4.0 * coord_scale);
+    if has_box {
+        let bg = cp.background_color.as_deref().unwrap_or("#111827");
+        let bg_col = hex_to_ass_color(bg, cp.background_opacity);
+        let box_pad = (6.0 * coord_scale).max(2.0);
+        let _ = write!(tags, "\\3c{}\\bord{:.1}\\shad0", bg_col, box_pad);
+    } else {
+        if let Some(stroke) = cp.stroke_color.as_deref().filter(|s| !s.trim().is_empty()) {
+            let outline_col = hex_to_ass_color(stroke, cp.opacity);
+            let outline_w = (cp.stroke_width as f64) * coord_scale * 0.6;
+            let _ = write!(tags, "\\3c{}\\bord{:.1}", outline_col, outline_w);
+        } else {
+            let _ = write!(tags, "\\bord0");
+        }
+
+        if let Some(shadow) = cp.shadow_color.as_deref().filter(|s| !s.trim().is_empty()) {
+            let shad_col = hex_to_ass_color(shadow, cp.shadow_opacity);
+            let shad_dist = cp.shadow_distance * coord_scale * 0.35;
+            let _ = write!(tags, "\\4c{}\\shad{:.1}", shad_col, shad_dist);
         } else {
             let _ = write!(tags, "\\shad0");
         }
-    } else if let Some(shadow) = cp.shadow_color.as_deref().filter(|s| !s.trim().is_empty()) {
-        let shad_col = hex_to_ass_color(shadow, cp.shadow_opacity);
-        let shad_dist = cp.shadow_distance * coord_scale * 0.35;
-        let _ = write!(tags, "\\4c{}\\shad{:.1}", shad_col, shad_dist);
-    } else {
-        let _ = write!(tags, "\\shad0");
     }
 
     if cp.glow {
-        let _ = write!(tags, "\\blur3");
+        let _ = write!(tags, "\\blur4");
     }
 
     if (cp.scale - 100.0).abs() > 0.1 {
@@ -240,8 +277,13 @@ fn build_ass_override_tags(
             CaptionAlignment::Center => (out_w as f64) / 2.0,
             CaptionAlignment::Right => (out_w as f64) - 24.0 * coord_scale,
         };
-        let pos_x = base_x + cp.position_x * coord_scale;
-        let pos_y = (out_h as f64) - default_margin_v + cp.position_y * coord_scale;
+        let base_y = match cp.vertical_alignment.as_deref() {
+            Some("top") => default_margin_v,
+            Some("middle") => (out_h as f64) / 2.0,
+            _ => (out_h as f64) - default_margin_v,
+        };
+        let pos_x = base_x + cp.position_x * pos_scale_x;
+        let pos_y = base_y + cp.position_y * pos_scale_y;
         let _ = write!(tags, "\\pos({:.1},{:.1})", pos_x, pos_y);
     }
 
@@ -360,6 +402,18 @@ fn export_project_with_progress(
         &request.settings.resolution,
     );
     let coord_scale = (out_w.min(out_h) as f64) / 360.0;
+    let pos_scale_x = request
+        .settings
+        .preview_width
+        .filter(|&w| w > 1.0)
+        .map(|w| out_w as f64 / w)
+        .unwrap_or(coord_scale);
+    let pos_scale_y = request
+        .settings
+        .preview_height
+        .filter(|&h| h > 1.0)
+        .map(|h| out_h as f64 / h)
+        .unwrap_or(coord_scale);
     let fps = request.settings.fps;
 
     let work_dir = std::env::temp_dir().join(format!("cutline_export_{}", Uuid::new_v4()));
@@ -458,7 +512,14 @@ fn export_project_with_progress(
     let is_single_default_video = single_video_asset
         .map(|(clip, asset)| {
             let vp = clip.video_props.clone().unwrap_or_default();
+            let ap = clip.audio_props.clone().unwrap_or_default();
+            let default_audio = (ap.speed - 1.0).abs() < 0.01
+                && ap.voice_changer.is_none()
+                && ap.fade_in_ms == 0
+                && ap.fade_out_ms == 0
+                && (ap.volume - 100.0).abs() < 0.1;
             asset.kind == MediaKind::Video
+                && default_audio
                 && clip.start_ms == 0
                 && (total_duration_ms - clip.duration_ms).abs() <= 50
                 && vp.position_x.abs() < 0.01
@@ -518,13 +579,21 @@ fn export_project_with_progress(
 
         if asset.has_audio {
             let (audible, track_vol) = track_audible(&clip.track_id);
-            if audible && track_vol > 0.001 {
+            let ap = clip.audio_props.clone().unwrap_or_default();
+            if audible {
                 let a_label = "vaud_0".to_string();
-                filter_lines.push(format!(
-                    "[{}:a]atrim=0:{:.3},asetpts=PTS-STARTPTS,volume={:.3},aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[{}]",
-                    cur_in, dur_sec, track_vol, a_label
-                ));
-                audio_mix_labels.push(format!("[{}]", a_label));
+                if let Some(chain) = build_clip_audio_chain(
+                    cur_in,
+                    &ap,
+                    track_vol,
+                    dur_sec,
+                    dur_sec * ap.speed.clamp(0.2, 4.0),
+                    0,
+                    &a_label,
+                ) {
+                    filter_lines.push(chain);
+                    audio_mix_labels.push(format!("[{}]", a_label));
+                }
             }
         }
     } else if is_single_default_video && format_lower != "gif" {
@@ -563,13 +632,21 @@ fn export_project_with_progress(
 
         if asset.has_audio {
             let (audible, track_vol) = track_audible(&clip.track_id);
-            if audible && track_vol > 0.001 {
+            let ap = clip.audio_props.clone().unwrap_or_default();
+            if audible {
                 let a_label = "vaud_0".to_string();
-                filter_lines.push(format!(
-                    "[{}:a]atrim=0:{:.3},asetpts=PTS-STARTPTS,volume={:.3},aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[{}]",
-                    cur_in, dur_sec, track_vol, a_label
-                ));
-                audio_mix_labels.push(format!("[{}]", a_label));
+                if let Some(chain) = build_clip_audio_chain(
+                    cur_in,
+                    &ap,
+                    track_vol,
+                    dur_sec,
+                    dur_sec * ap.speed.clamp(0.2, 4.0),
+                    0,
+                    &a_label,
+                ) {
+                    filter_lines.push(chain);
+                    audio_mix_labels.push(format!("[{}]", a_label));
+                }
             }
         }
     } else {
@@ -629,8 +706,8 @@ fn export_project_with_progress(
             let vp = clip.video_props.clone().unwrap_or_default();
             let scale_factor = (vp.scale / 100.0).clamp(0.1, 3.0);
             let opacity = (vp.opacity / 100.0).clamp(0.0, 1.0);
-            let dx = vp.position_x * coord_scale;
-            let dy = vp.position_y * coord_scale;
+            let dx = vp.position_x * pos_scale_x;
+            let dy = vp.position_y * pos_scale_y;
 
             let cx = (vp.crop_x / 100.0).clamp(0.0, 0.99);
             let cy = (vp.crop_y / 100.0).clamp(0.0, 0.99);
@@ -721,13 +798,21 @@ fn export_project_with_progress(
 
             if asset.kind == MediaKind::Video && asset.has_audio {
                 let (audible, track_vol) = track_audible(&clip.track_id);
-                if audible && track_vol > 0.001 {
+                let ap = clip.audio_props.clone().unwrap_or_default();
+                if audible {
                     let a_label = format!("vaud_{}", idx);
-                    filter_lines.push(format!(
-                        "[{}:a]atrim=0:{:.3},asetpts=PTS-STARTPTS,volume={:.3},adelay={}|{},aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[{}]",
-                        cur_in, dur_sec, track_vol, clip.start_ms, clip.start_ms, a_label
-                    ));
-                    audio_mix_labels.push(format!("[{}]", a_label));
+                    if let Some(chain) = build_clip_audio_chain(
+                        cur_in,
+                        &ap,
+                        track_vol,
+                        dur_sec,
+                        dur_sec * ap.speed.clamp(0.2, 4.0),
+                        clip.start_ms,
+                        &a_label,
+                    ) {
+                        filter_lines.push(chain);
+                        audio_mix_labels.push(format!("[{}]", a_label));
+                    }
                 }
             }
         }
@@ -740,93 +825,149 @@ fn export_project_with_progress(
             let Some(ep) = eff_clip.effect_props.as_ref() else {
                 continue;
             };
-            if ep.effect_type == "blur" && ep.blur > 0.1 {
-                let sigma = (ep.blur / 100.0) * 18.0 * short_side_scale;
-                if sigma > 0.05 {
-                    let start_sec = (eff_clip.start_ms as f64) / 1000.0;
-                    let end_sec = ((eff_clip.start_ms + eff_clip.duration_ms) as f64) / 1000.0;
-                    let dry_label = format!("veff_dry_{}", eff_idx);
-                    let wet_label = format!("veff_wet_{}", eff_idx);
-                    let blur_label = format!("veff_blur_{}", eff_idx);
-                    let out_label = format!("veff_out_{}", eff_idx);
-                    filter_lines.push(format!(
-                        "[{}]split=2[{}][{}]",
-                        last_video_label, dry_label, wet_label
-                    ));
+            let intensity = ep.blur.clamp(0.0, 100.0);
+            if intensity <= 0.1 {
+                continue;
+            }
+            let eff_filter = match ep.effect_type.as_str() {
+                "blur" => {
+                    let sigma = (intensity / 100.0) * 18.0 * short_side_scale;
+                    if sigma > 0.05 {
+                        Some(format!("gblur=sigma={:.2}", sigma))
+                    } else {
+                        None
+                    }
+                }
+                "pixelate" => {
+                    let block = ((intensity / 100.0) * 28.0 * short_side_scale).max(2.0).round() as u32;
+                    let dw = (out_w / block).max(4);
+                    let dh = (out_h / block).max(4);
+                    Some(format!(
+                        "scale={}:{}:flags=neighbor,scale={}:{}:flags=neighbor",
+                        dw, dh, out_w, out_h
+                    ))
+                }
+                "grayscale" => {
+                    let sat = (1.0 - intensity / 100.0).clamp(0.0, 1.0);
+                    Some(format!("hue=s={:.3}", sat))
+                }
+                "sepia" => {
+                    let k = (intensity / 100.0).clamp(0.0, 1.0);
+                    let rr = (1.0 - k) + k * 0.393;
+                    let rg = k * 0.769;
+                    let rb = k * 0.189;
+                    let gr = k * 0.349;
+                    let gg = (1.0 - k) + k * 0.686;
+                    let gb = k * 0.168;
+                    let br = k * 0.272;
+                    let bg = k * 0.534;
+                    let bb = (1.0 - k) + k * 0.131;
+                    Some(format!(
+                        "colorchannelmixer={:.3}:{:.3}:{:.3}:0:{:.3}:{:.3}:{:.3}:0:{:.3}:{:.3}:{:.3}",
+                        rr, rg, rb, gr, gg, gb, br, bg, bb
+                    ))
+                }
+                "invert" => {
+                    let k = (intensity / 100.0).clamp(0.0, 1.0);
+                    if k >= 0.99 {
+                        Some("negate".to_string())
+                    } else {
+                        Some(format!(
+                            "lutrgb=r='val*(1-{:.3})+(255-val)*{:.3}':g='val*(1-{:.3})+(255-val)*{:.3}':b='val*(1-{:.3})+(255-val)*{:.3}'",
+                            k, k, k, k, k, k
+                        ))
+                    }
+                }
+                "vignette" => {
+                    let angle = 0.25 + (intensity / 100.0) * 1.15;
+                    Some(format!("vignette=angle={:.3}", angle))
+                }
+                "sharpen" => {
+                    let amount = 0.2 + (intensity / 100.0) * 2.2;
+                    Some(format!("unsharp=5:5:{:.2}:5:5:0.0", amount))
+                }
+                _ => None,
+            };
+            if let Some(eff_filter) = eff_filter {
+                let start_sec = (eff_clip.start_ms as f64) / 1000.0;
+                let end_sec = ((eff_clip.start_ms + eff_clip.duration_ms) as f64) / 1000.0;
+                let dry_label = format!("veff_dry_{}", eff_idx);
+                let wet_label = format!("veff_wet_{}", eff_idx);
+                let fx_label = format!("veff_fx_{}", eff_idx);
+                let out_label = format!("veff_out_{}", eff_idx);
+                filter_lines.push(format!(
+                    "[{}]split=2[{}][{}]",
+                    last_video_label, dry_label, wet_label
+                ));
 
-                    let mask_type = ep.mask_type.as_deref().unwrap_or("none");
-                    let invert = ep.mask_invert.unwrap_or(false);
-                    if mask_type != "none" && !invert && (mask_type == "rectangle" || mask_type == "horizontal" || mask_type == "mirror") {
-                        let s = (ep.mask_size.unwrap_or(100.0) / 100.0).clamp(0.1, 3.0);
-                        let (base_w, base_h) = if let (Some(mw), Some(mh)) = (ep.mask_width, ep.mask_height) {
-                            ((mw / 100.0) * out_w as f64, (mh / 100.0) * out_h as f64)
-                        } else if mask_type == "horizontal" {
-                            (out_w as f64, out_h as f64 * 0.5 * s)
-                        } else if mask_type == "mirror" {
-                            (out_w as f64, out_h as f64 * 0.36 * s)
-                        } else {
-                            (out_w as f64 * 0.76 * s, out_h as f64 * 0.76 * s)
-                        };
-                        let px = ep.mask_position_x.unwrap_or(0.0) * coord_scale;
-                        let py = ep.mask_position_y.unwrap_or(0.0) * coord_scale;
-                        let cx = out_w as f64 / 2.0 + px;
-                        let cy = out_h as f64 / 2.0 + py;
-                        let x0 = ((cx - base_w / 2.0).round() as i64).clamp(0, (out_w as i64 - 2).max(0));
-                        let y0 = ((cy - base_h / 2.0).round() as i64).clamp(0, (out_h as i64 - 2).max(0));
-                        let x1 = ((cx + base_w / 2.0).round() as i64).clamp(x0 + 2, out_w as i64);
-                        let y1 = ((cy + base_h / 2.0).round() as i64).clamp(y0 + 2, out_h as i64);
-                        let cw = (x1 - x0).max(2);
-                        let ch = (y1 - y0).max(2);
+                let mask_type = ep.mask_type.as_deref().unwrap_or("none");
+                if mask_type != "none" {
+                    let mask_path = work_dir.join(format!("eff_mask_{}.pgm", eff_idx));
+                    write_effect_mask_pgm(
+                        &mask_path,
+                        ep,
+                        out_w,
+                        out_h,
+                        pos_scale_x,
+                        pos_scale_y,
+                    )?;
+                    let mask_in = input_idx;
+                    input_idx += 1;
+                    ffmpeg_args.push("-loop".to_string());
+                    ffmpeg_args.push("1".to_string());
+                    ffmpeg_args.push("-i".to_string());
+                    ffmpeg_args.push(mask_path.to_string_lossy().to_string());
+
+                    let feather = ep.mask_feather.unwrap_or(0.0).clamp(0.0, 100.0);
+                    let mask_label = format!("veff_mask_{}", eff_idx);
+                    if feather > 0.5 {
+                        let feather_sigma = feather * 0.35 * short_side_scale;
                         filter_lines.push(format!(
-                            "[{}]crop={}:{}:{}:{},gblur=sigma={:.2}[{}]",
-                            wet_label, cw, ch, x0, y0, sigma, blur_label
-                        ));
-                        filter_lines.push(format!(
-                            "[{}][{}]overlay=x={}:y={}:enable='between(t,{:.3},{:.3})':eof_action=pass[{}]",
-                            dry_label, blur_label, x0, y0, start_sec, end_sec, out_label
-                        ));
-                    } else if mask_type == "circle" && !invert {
-                        let s = (ep.mask_size.unwrap_or(100.0) / 100.0).clamp(0.1, 3.0);
-                        let min_side = out_w.min(out_h) as f64;
-                        let (bw, bh) = if let (Some(mw), Some(mh)) = (ep.mask_width, ep.mask_height) {
-                            ((mw / 100.0) * out_w as f64, (mh / 100.0) * out_h as f64)
-                        } else {
-                            let d = min_side * 0.84 * s;
-                            (d, d)
-                        };
-                        let px = ep.mask_position_x.unwrap_or(0.0) * coord_scale;
-                        let py = ep.mask_position_y.unwrap_or(0.0) * coord_scale;
-                        let cx = out_w as f64 / 2.0 + px;
-                        let cy = out_h as f64 / 2.0 + py;
-                        let rx = (bw / 2.0).max(2.0);
-                        let ry = (bh / 2.0).max(2.0);
-                        filter_lines.push(format!(
-                            "[{}]gblur=sigma={:.2},format=yuva420p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='if(lte(pow((X-{:.1})/{:.1},2)+pow((Y-{:.1})/{:.1},2),1),255,0)'[{}]",
-                            wet_label, sigma, cx, rx, cy, ry, blur_label
-                        ));
-                        filter_lines.push(format!(
-                            "[{}][{}]overlay=enable='between(t,{:.3},{:.3})':eof_action=pass[{}]",
-                            dry_label, blur_label, start_sec, end_sec, out_label
+                            "[{}:v]gblur=sigma={:.2}[{}]",
+                            mask_in, feather_sigma, mask_label
                         ));
                     } else {
-                        filter_lines.push(format!(
-                            "[{}]gblur=sigma={:.2}[{}]",
-                            wet_label, sigma, blur_label
-                        ));
-                        filter_lines.push(format!(
-                            "[{}][{}]overlay=enable='between(t,{:.3},{:.3})':eof_action=pass[{}]",
-                            dry_label, blur_label, start_sec, end_sec, out_label
-                        ));
+                        filter_lines.push(format!("[{}:v]null[{}]", mask_in, mask_label));
                     }
-                    last_video_label = out_label;
+
+                    filter_lines.push(format!(
+                        "[{}]{},format=yuva420p[{}]",
+                        wet_label, eff_filter, fx_label
+                    ));
+                    let merged_label = format!("veff_mrg_{}", eff_idx);
+                    filter_lines.push(format!(
+                        "[{}][{}]alphamerge[{}]",
+                        fx_label, mask_label, merged_label
+                    ));
+                    filter_lines.push(format!(
+                        "[{}][{}]overlay=enable='between(t,{:.3},{:.3})':eof_action=pass[{}]",
+                        dry_label, merged_label, start_sec, end_sec, out_label
+                    ));
+                } else {
+                    filter_lines.push(format!(
+                        "[{}]{}[{}]",
+                        wet_label, eff_filter, fx_label
+                    ));
+                    filter_lines.push(format!(
+                        "[{}][{}]overlay=enable='between(t,{:.3},{:.3})':eof_action=pass[{}]",
+                        dry_label, fx_label, start_sec, end_sec, out_label
+                    ));
                 }
+                last_video_label = out_label;
             }
         }
     }
 
     // 3. Caption burn-in via ASS subtitles
     if !can_copy_video && !caption_clips.is_empty() {
-        let ass_content = build_ass_subtitles(&caption_clips, out_w, out_h, coord_scale);
+        let ass_content = build_ass_subtitles(
+            &caption_clips,
+            out_w,
+            out_h,
+            coord_scale,
+            pos_scale_x,
+            pos_scale_y,
+        );
         let ass_path = work_dir.join("captions.ass");
         fs::write(&ass_path, ass_content).map_err(|e| {
             AppError::new(
@@ -881,17 +1022,22 @@ fn export_project_with_progress(
 
         let ap = clip.audio_props.clone().unwrap_or_default();
         let speed = ap.speed.clamp(0.2, 4.0);
-        let clip_vol = (ap.volume / 100.0).clamp(0.0, 2.0);
-        let eff_vol = (track_vol * clip_vol).clamp(0.0, 2.0);
-        if eff_vol <= 0.001 {
-            continue;
-        }
-
         let source_start_sec = (clip.source_start_ms as f64) / 1000.0;
         let dur_sec = (clip.duration_ms as f64) / 1000.0;
         let source_span_sec = dur_sec * speed;
 
-        let cur_in = input_idx;
+        let a_label = format!("aud_{}", idx);
+        let Some(chain) = build_clip_audio_chain(
+            input_idx,
+            &ap,
+            track_vol,
+            dur_sec,
+            source_span_sec,
+            clip.start_ms,
+            &a_label,
+        ) else {
+            continue;
+        };
         input_idx += 1;
 
         ffmpeg_args.push("-ss".to_string());
@@ -899,54 +1045,7 @@ fn export_project_with_progress(
         ffmpeg_args.push("-i".to_string());
         ffmpeg_args.push(asset.path.clone());
 
-        let mut achain = format!(
-            "[{}:a]atrim=0:{:.3},asetpts=PTS-STARTPTS",
-            cur_in, source_span_sec
-        );
-        if (speed - 1.0).abs() > 0.01 {
-            let _ = write!(achain, ",{}", build_atempo_chain(speed));
-        }
-        if let Some(vc) = ap.voice_changer.as_deref() {
-            let vc_filter = match vc {
-                "autotune" => Some(",chorus=0.5:0.9:50|60:0.4|0.32:0.25|0.4:2|1.3,treble=g=2"),
-                "valley" => Some(",aecho=0.8:0.88:120|240:0.4|0.25,lowpass=f=3500"),
-                "3d-surround" => Some(",apulsator=mode=sine:hz=0.25:width=0.9:amount=0.8"),
-                "teenager" => Some(",asetrate=48000*1.12,aresample=48000,atempo=0.8929"),
-                "energetic" => Some(",asetrate=48000*1.08,aresample=48000,atempo=0.9259,treble=g=3"),
-                "sweet" => Some(",asetrate=48000*1.18,aresample=48000,atempo=0.8475,equalizer=f=2400:width_type=o:width=1.5:g=3"),
-                "elf" => Some(",asetrate=48000*1.38,aresample=48000,atempo=0.7246"),
-                "deep" => Some(",asetrate=48000*0.78,aresample=48000,atempo=1.2821,bass=g=4"),
-                "high" => Some(",asetrate=48000*1.28,aresample=48000,atempo=0.7813"),
-                "low" => Some(",asetrate=48000*0.84,aresample=48000,atempo=1.1905"),
-                "robot" => Some(",afftfilt=real='hypot(re,im)*sin(0)':imag='hypot(re,im)*cos(0)':win_size=512:overlap=0.75"),
-                "echo" => Some(",aecho=0.8:0.85:90|180:0.45|0.25"),
-                "telephone" => Some(",highpass=f=300,lowpass=f=3400,acompressor=threshold=-20dB:ratio=4"),
-                _ => None,
-            };
-            if let Some(f) = vc_filter {
-                achain.push_str(f);
-            }
-        }
-        if ap.fade_in_ms > 0 {
-            let fade_in_sec = ((ap.fade_in_ms as f64) / 1000.0).min(dur_sec);
-            let _ = write!(achain, ",afade=t=in:st=0:d={:.3}", fade_in_sec);
-        }
-        if ap.fade_out_ms > 0 {
-            let fade_out_sec = ((ap.fade_out_ms as f64) / 1000.0).min(dur_sec);
-            let fade_out_start = (dur_sec - fade_out_sec).max(0.0);
-            let _ = write!(
-                achain,
-                ",afade=t=out:st={:.3}:d={:.3}",
-                fade_out_start, fade_out_sec
-            );
-        }
-        let a_label = format!("aud_{}", idx);
-        let _ = write!(
-            achain,
-            ",volume={:.3},adelay={}|{},aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[{}]",
-            eff_vol, clip.start_ms, clip.start_ms, a_label
-        );
-        filter_lines.push(achain);
+        filter_lines.push(chain);
         audio_mix_labels.push(format!("[{}]", a_label));
     }
 
@@ -1167,4 +1266,206 @@ fn export_project_with_progress(
     }
 
     Ok(())
+}
+
+fn build_clip_audio_chain(
+    input_idx: usize,
+    ap: &AudioClipProps,
+    track_vol: f64,
+    dur_sec: f64,
+    source_span_sec: f64,
+    delay_ms: i64,
+    a_label: &str,
+) -> Option<String> {
+    let speed = ap.speed.clamp(0.2, 4.0);
+    let clip_vol = (ap.volume / 100.0).clamp(0.0, 2.0);
+    let eff_vol = (track_vol * clip_vol).clamp(0.0, 2.0);
+    if eff_vol <= 0.001 {
+        return None;
+    }
+
+    let mut achain = format!(
+        "[{}:a]atrim=0:{:.3},asetpts=PTS-STARTPTS",
+        input_idx, source_span_sec
+    );
+    if (speed - 1.0).abs() > 0.01 {
+        let _ = write!(achain, ",{}", build_atempo_chain(speed));
+    }
+    if let Some(vc) = ap.voice_changer.as_deref() {
+        let vc_filter = match vc {
+            "valley" => Some(",aecho=0.8:0.88:120|240:0.4|0.25,lowpass=f=3500"),
+            "3d-surround" => Some(",apulsator=mode=sine:hz=0.25:width=0.9:amount=0.8"),
+            "teenager" => Some(",rubberband=pitch=1.14"),
+            "energetic" => Some(",rubberband=pitch=1.08,treble=g=3"),
+            "sweet" => Some(",rubberband=pitch=1.20,equalizer=f=2400:width_type=o:width=1.5:g=3"),
+            "elf" => Some(",rubberband=pitch=1.40"),
+            "deep" => Some(",rubberband=pitch=0.76,bass=g=4"),
+            "high" => Some(",rubberband=pitch=1.28"),
+            "low" => Some(",rubberband=pitch=0.86"),
+            "robot" => Some(",afftfilt=real='hypot(re,im)*sin(0)':imag='hypot(re,im)*cos(0)':win_size=512:overlap=0.75"),
+            "echo" => Some(",aecho=0.8:0.85:90|180:0.45|0.25"),
+            "telephone" => Some(",highpass=f=300,lowpass=f=3400,acompressor=threshold=-20dB:ratio=4"),
+            "megaphone" => Some(",highpass=f=500,lowpass=f=2800,acompressor=threshold=-18dB:ratio=6,treble=g=4"),
+            _ => None,
+        };
+        if let Some(f) = vc_filter {
+            achain.push_str(f);
+        }
+    }
+    if ap.fade_in_ms > 0 {
+        let fade_in_sec = ((ap.fade_in_ms as f64) / 1000.0).min(dur_sec);
+        let _ = write!(achain, ",afade=t=in:st=0:d={:.3}", fade_in_sec);
+    }
+    if ap.fade_out_ms > 0 {
+        let fade_out_sec = ((ap.fade_out_ms as f64) / 1000.0).min(dur_sec);
+        let fade_out_start = (dur_sec - fade_out_sec).max(0.0);
+        let _ = write!(
+            achain,
+            ",afade=t=out:st={:.3}:d={:.3}",
+            fade_out_start, fade_out_sec
+        );
+    }
+    if delay_ms > 0 {
+        let _ = write!(
+            achain,
+            ",volume={:.3},adelay={}|{},aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[{}]",
+            eff_vol, delay_ms, delay_ms, a_label
+        );
+    } else {
+        let _ = write!(
+            achain,
+            ",volume={:.3},aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[{}]",
+            eff_vol, a_label
+        );
+    }
+    Some(achain)
+}
+
+fn write_effect_mask_pgm(
+    path: &Path,
+    ep: &EffectClipProps,
+    out_w: u32,
+    out_h: u32,
+    pos_scale_x: f64,
+    pos_scale_y: f64,
+) -> Result<(), AppError> {
+    let w = out_w as f64;
+    let h = out_h as f64;
+    let min_side = w.min(h);
+    let mask_type = ep.mask_type.as_deref().unwrap_or("none");
+    let s = (ep.mask_size.unwrap_or(100.0) / 100.0).clamp(0.1, 3.0);
+    let invert = ep.mask_invert.unwrap_or(false);
+    let px = ep.mask_position_x.unwrap_or(0.0) * pos_scale_x;
+    let py = ep.mask_position_y.unwrap_or(0.0) * pos_scale_y;
+    let cx = w / 2.0 + px;
+    let cy = h / 2.0 + py;
+    let rot_rad = ep.mask_rotation.unwrap_or(0.0).to_radians();
+    let cos_r = rot_rad.cos();
+    let sin_r = rot_rad.sin();
+
+    let custom_w = ep.mask_width.map(|mw| (mw / 100.0 * w).clamp(8.0, w * 2.0));
+    let custom_h = ep.mask_height.map(|mh| (mh / 100.0 * h).clamp(8.0, h * 2.0));
+
+    let star_pts: Vec<(f64, f64)> = if mask_type == "stars" {
+        let outer_rx = custom_w.map(|v| v / 2.0).unwrap_or(min_side * 0.44 * s);
+        let outer_ry = custom_h.map(|v| v / 2.0).unwrap_or(min_side * 0.44 * s);
+        let inner_rx = outer_rx * (0.19 / 0.44);
+        let inner_ry = outer_ry * (0.19 / 0.44);
+        (0..10)
+            .map(|i| {
+                let rx = if i % 2 == 0 { outer_rx } else { inner_rx };
+                let ry = if i % 2 == 0 { outer_ry } else { inner_ry };
+                let ang = (-90.0 + (i as f64) * 36.0).to_radians();
+                (rx * ang.cos(), ry * ang.sin())
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let fg: u8 = if invert { 0 } else { 255 };
+    let bg: u8 = if invert { 255 } else { 0 };
+    let mut pixels = vec![bg; (out_w as usize) * (out_h as usize)];
+
+    let half_w = match mask_type {
+        "horizontal" | "mirror" => custom_w.map(|v| v / 2.0).unwrap_or(w * 1.5),
+        "circle" => custom_w.map(|v| v / 2.0).unwrap_or(min_side * 0.42 * s),
+        "rectangle" => custom_w.map(|v| v / 2.0).unwrap_or(w * 0.38 * s),
+        "heart" => custom_w.map(|v| v / 2.0).unwrap_or(min_side * 0.456 * s),
+        "stars" => custom_w.map(|v| v / 2.0).unwrap_or(min_side * 0.44 * s),
+        _ => w / 2.0,
+    };
+    let half_h = match mask_type {
+        "horizontal" => custom_h.map(|v| v / 2.0).unwrap_or(h * 0.25 * s),
+        "mirror" => custom_h.map(|v| v / 2.0).unwrap_or(h * 0.18 * s),
+        "circle" => custom_h.map(|v| v / 2.0).unwrap_or(min_side * 0.42 * s),
+        "rectangle" => custom_h.map(|v| v / 2.0).unwrap_or(h * 0.38 * s),
+        "heart" => custom_h.map(|v| v / 2.0).unwrap_or(min_side * 0.342 * s),
+        "stars" => custom_h.map(|v| v / 2.0).unwrap_or(min_side * 0.44 * s),
+        _ => h / 2.0,
+    };
+
+    for y in 0..out_h {
+        let dy_world = (y as f64) + 0.5 - cy;
+        let row_offset = (y as usize) * (out_w as usize);
+        for x in 0..out_w {
+            let dx_world = (x as f64) + 0.5 - cx;
+            // Inverse rotate into mask local coordinates centered at (0, 0)
+            let lx = dx_world * cos_r + dy_world * sin_r;
+            let ly = -dx_world * sin_r + dy_world * cos_r;
+
+            let inside = match mask_type {
+                "rectangle" | "mirror" => lx.abs() <= half_w && ly.abs() <= half_h,
+                "horizontal" => {
+                    if custom_h.is_some() {
+                        lx.abs() <= half_w && ly.abs() <= half_h
+                    } else {
+                        lx.abs() <= half_w && ly >= -2.0 * half_h && ly <= 0.0
+                    }
+                }
+                "circle" => {
+                    let nx = lx / half_w.max(1.0);
+                    let ny = ly / half_h.max(1.0);
+                    nx * nx + ny * ny <= 1.0
+                }
+                "heart" => {
+                    let nx = lx / half_w.max(1.0);
+                    let ny = -ly / half_h.max(1.0);
+                    let t = nx * nx + ny * ny - 1.0;
+                    t * t * t - nx * nx * ny * ny * ny <= 0.0
+                }
+                "stars" => {
+                    let mut hit = false;
+                    let mut j = star_pts.len() - 1;
+                    for i in 0..star_pts.len() {
+                        let (xi, yi) = star_pts[i];
+                        let (xj, yj) = star_pts[j];
+                        if ((yi > ly) != (yj > ly))
+                            && (lx < (xj - xi) * (ly - yi) / (yj - yi + 1e-9) + xi)
+                        {
+                            hit = !hit;
+                        }
+                        j = i;
+                    }
+                    hit
+                }
+                _ => true,
+            };
+            if inside {
+                pixels[row_offset + (x as usize)] = fg;
+            }
+        }
+    }
+
+    let header = format!("P5\n{} {}\n255\n", out_w, out_h);
+    let mut file_bytes = Vec::with_capacity(header.len() + pixels.len());
+    file_bytes.extend_from_slice(header.as_bytes());
+    file_bytes.extend_from_slice(&pixels);
+    fs::write(path, file_bytes).map_err(|e| {
+        AppError::new(
+            ErrorCode::InternalError,
+            "Failed to write effect mask file for export.",
+            Some(e.to_string()),
+        )
+    })
 }

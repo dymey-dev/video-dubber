@@ -27,7 +27,7 @@ export const CAPTION_STYLE_PRESETS: CaptionStylePreset[] = [
   },
   {
     id: "black-pill",
-    label: "Dark Pill",
+    label: "Dark Box",
     fillColor: "#FFFFFF",
     strokeColor: null,
     strokeWidth: 0,
@@ -38,7 +38,7 @@ export const CAPTION_STYLE_PRESETS: CaptionStylePreset[] = [
   },
   {
     id: "white-pill",
-    label: "Light Pill",
+    label: "Light Box",
     fillColor: "#111827",
     strokeColor: null,
     strokeWidth: 0,
@@ -71,7 +71,7 @@ export const CAPTION_STYLE_PRESETS: CaptionStylePreset[] = [
   },
   {
     id: "purple-pill",
-    label: "Violet Pill",
+    label: "Violet Box",
     fillColor: "#FFFFFF",
     strokeColor: null,
     strokeWidth: 0,
@@ -82,7 +82,7 @@ export const CAPTION_STYLE_PRESETS: CaptionStylePreset[] = [
   },
   {
     id: "yellow-pill",
-    label: "Amber Pill",
+    label: "Amber Box",
     fillColor: "#111827",
     strokeColor: null,
     strokeWidth: 0,
@@ -93,7 +93,7 @@ export const CAPTION_STYLE_PRESETS: CaptionStylePreset[] = [
   },
   {
     id: "blue-outline",
-    label: "Indigo Outline",
+    label: "Indigo Glow",
     fillColor: "#93C5FD",
     strokeColor: "#1D4ED8",
     strokeWidth: 2,

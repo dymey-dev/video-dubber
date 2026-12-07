@@ -18,6 +18,7 @@ pub fn run() {
             project::save_project,
             project::open_project,
             media::import_media,
+            media::prepare_video_proxy,
             media::generate_timeline_thumbnails,
             media::get_audio_waveform,
             media::reverse_video_clip,

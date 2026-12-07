@@ -116,6 +116,10 @@ export const commands = {
     return invokeTyped<ImportMediaResponse>("import_media", { request });
   },
 
+  async prepareVideoProxy(path: string): Promise<string | null> {
+    return invokeTyped<string | null>("prepare_video_proxy", { path });
+  },
+
   async generateTimelineThumbnails(
     request: GenerateThumbnailsRequest
   ): Promise<GenerateThumbnailsResponse> {

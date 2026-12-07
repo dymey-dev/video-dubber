@@ -6,7 +6,7 @@ use crate::types::{
 use crate::validation::validate_media_path;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
@@ -215,9 +215,10 @@ fn extract_frame_data_url(path: &str, timestamp_sec: f64, width: u32) -> Option<
     Some(format!("data:image/jpeg;base64,{}", BASE64.encode(&output.stdout)))
 }
 
-fn extract_waveform_peaks(path: &str, bins: usize) -> Vec<f32> {
+fn extract_waveform_peaks(path: &str, bins: usize, duration_ms: i64) -> Vec<f32> {
     let target_bins = bins.clamp(16, 1024);
-    let output = hidden_command("ffmpeg")
+    let sample_rate = 1000_usize;
+    let mut child = match hidden_low_prio_command("ffmpeg")
         .args([
             "-v",
             "error",
@@ -227,37 +228,74 @@ fn extract_waveform_peaks(path: &str, bins: usize) -> Vec<f32> {
             "-ac",
             "1",
             "-ar",
-            "8000",
+            "1000",
             "-f",
             "s16le",
             "pipe:1",
         ])
-        .output();
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
 
-    let Ok(output) = output else {
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
         return Vec::new();
     };
-    if !output.status.success() || output.stdout.len() < 2 {
-        return Vec::new();
-    }
 
-    let sample_count = output.stdout.len() / 2;
+    let expected_samples = if duration_ms > 0 {
+        ((duration_ms as f64 / 1000.0) * sample_rate as f64).max(target_bins as f64)
+    } else {
+        (60.0 * sample_rate as f64).max(target_bins as f64)
+    };
+
     let mut peaks = vec![0.0_f32; target_bins];
-    let samples_per_bin = (sample_count as f64 / target_bins as f64).max(1.0);
+    let mut buf = [0_u8; 16384];
+    let mut carry: Option<u8> = None;
+    let mut sample_idx: usize = 0;
 
-    for (bin_idx, peak) in peaks.iter_mut().enumerate() {
-        let start = (bin_idx as f64 * samples_per_bin).floor() as usize;
-        let end = (((bin_idx + 1) as f64 * samples_per_bin).ceil() as usize).min(sample_count);
-        let mut max_amp = 0.0_f32;
-        for i in start..end {
-            let byte_idx = i * 2;
-            let sample = i16::from_le_bytes([output.stdout[byte_idx], output.stdout[byte_idx + 1]]);
-            let norm = (sample as f32).abs() / 32768.0;
-            if norm > max_amp {
-                max_amp = norm;
+    loop {
+        let n = match stdout.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        let mut i = 0;
+        if let Some(prev_byte) = carry.take() {
+            if n > 0 {
+                let sample = i16::from_le_bytes([prev_byte, buf[0]]);
+                let norm = (sample as f32).abs() / 32768.0;
+                let bin = (((sample_idx as f64 / expected_samples) * target_bins as f64) as usize)
+                    .min(target_bins - 1);
+                if norm > peaks[bin] {
+                    peaks[bin] = norm;
+                }
+                sample_idx += 1;
+                i = 1;
             }
         }
-        *peak = max_amp.clamp(0.0, 1.0);
+        while i + 1 < n {
+            let sample = i16::from_le_bytes([buf[i], buf[i + 1]]);
+            let norm = (sample as f32).abs() / 32768.0;
+            let bin = (((sample_idx as f64 / expected_samples) * target_bins as f64) as usize)
+                .min(target_bins - 1);
+            if norm > peaks[bin] {
+                peaks[bin] = norm;
+            }
+            sample_idx += 1;
+            i += 2;
+        }
+        if i < n {
+            carry = Some(buf[i]);
+        }
+    }
+
+    let status = child.wait().ok();
+    if sample_idx == 0 || !status.map(|s| s.success()).unwrap_or(false) {
+        return Vec::new();
     }
 
     let global_max = peaks.iter().copied().fold(0.0_f32, f32::max);
@@ -294,14 +332,18 @@ pub fn import_single_media_path(raw_path: &str) -> Result<MediaAsset, AppError> 
         MediaKind::Audio => None,
     };
 
-    let waveform_peaks = if kind == MediaKind::Audio || (kind == MediaKind::Video && meta.has_audio) {
-        extract_waveform_peaks(raw_path, 360)
+    // Keep import instant for long files (> 2 min); frontend fetches full waveform in background.
+    let waveform_peaks = if (kind == MediaKind::Audio || (kind == MediaKind::Video && meta.has_audio))
+        && duration_ms <= 120_000
+    {
+        extract_waveform_peaks(raw_path, 360, duration_ms)
     } else {
         Vec::new()
     };
 
+    // Only attach an already-cached H.264 proxy during import; transcoding runs asynchronously after import.
     let preview_path = if kind == MediaKind::Video {
-        ensure_h264_preview_proxy(
+        find_cached_h264_preview_proxy(
             raw_path,
             meta.video_codec.as_deref(),
             meta.video_pix_fmt.as_deref(),
@@ -325,11 +367,11 @@ pub fn import_single_media_path(raw_path: &str) -> Result<MediaAsset, AppError> 
     })
 }
 
-fn ensure_h264_preview_proxy(
+fn compute_proxy_paths(
     raw_path: &str,
     video_codec: Option<&str>,
     video_pix_fmt: Option<&str>,
-) -> Option<String> {
+) -> Option<(PathBuf, PathBuf, PathBuf)> {
     let codec = video_codec.unwrap_or("").to_ascii_lowercase();
     let pix_fmt = video_pix_fmt.unwrap_or("yuv420p").to_ascii_lowercase();
     let is_web_h264 =
@@ -354,13 +396,34 @@ fn ensure_h264_preview_proxy(
     let key = format!("{:016x}", hasher.finish());
 
     let proxy_dir = std::env::temp_dir().join("cutline-proxies");
-    let _ = std::fs::create_dir_all(&proxy_dir);
     let proxy_path = proxy_dir.join(format!("{}.mp4", key));
+    let tmp_path = proxy_dir.join(format!("{}.tmp.mp4", key));
+    Some((proxy_dir, proxy_path, tmp_path))
+}
+
+fn find_cached_h264_preview_proxy(
+    raw_path: &str,
+    video_codec: Option<&str>,
+    video_pix_fmt: Option<&str>,
+) -> Option<String> {
+    let (_, proxy_path, _) = compute_proxy_paths(raw_path, video_codec, video_pix_fmt)?;
+    if proxy_path.is_file() && std::fs::metadata(&proxy_path).map(|m| m.len() > 0).unwrap_or(false) {
+        Some(proxy_path.to_string_lossy().to_string())
+    } else {
+        None
+    }
+}
+
+fn ensure_h264_preview_proxy(
+    raw_path: &str,
+    video_codec: Option<&str>,
+    video_pix_fmt: Option<&str>,
+) -> Option<String> {
+    let (proxy_dir, proxy_path, tmp_path) = compute_proxy_paths(raw_path, video_codec, video_pix_fmt)?;
+    let _ = std::fs::create_dir_all(&proxy_dir);
     if proxy_path.is_file() && std::fs::metadata(&proxy_path).map(|m| m.len() > 0).unwrap_or(false) {
         return Some(proxy_path.to_string_lossy().to_string());
     }
-
-    let tmp_path = proxy_dir.join(format!("{}.tmp.mp4", key));
     let tmp_str = tmp_path.to_string_lossy().to_string();
     let out = hidden_low_prio_command("ffmpeg")
         .args([
@@ -419,14 +482,67 @@ pub async fn import_media(request: ImportMediaRequest) -> Result<ImportMediaResp
         })?
 }
 
+#[tauri::command]
+pub async fn prepare_video_proxy(path: String) -> Result<Option<String>, AppError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let kind = validate_media_path(&path)?;
+        if kind != MediaKind::Video {
+            return Ok(None);
+        }
+        let meta = probe_media(&path)?;
+        Ok(ensure_h264_preview_proxy(
+            &path,
+            meta.video_codec.as_deref(),
+            meta.video_pix_fmt.as_deref(),
+        ))
+    })
+    .await
+    .map_err(|e| {
+        AppError::new(
+            ErrorCode::InternalError,
+            "Video proxy task failed.",
+            Some(e.to_string()),
+        )
+    })?
+}
+
 pub fn import_media_sync(request: ImportMediaRequest) -> Result<ImportMediaResponse, AppError> {
     if request.paths.is_empty() {
         return Err(AppError::validation("Please select at least one media file to import."));
     }
 
-    let mut assets = Vec::with_capacity(request.paths.len());
-    for raw_path in &request.paths {
-        assets.push(import_single_media_path(raw_path)?);
+    let count = request.paths.len();
+    if count == 1 {
+        let asset = import_single_media_path(&request.paths[0])?;
+        return Ok(ImportMediaResponse { assets: vec![asset] });
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let slots: std::sync::Mutex<Vec<Option<Result<MediaAsset, AppError>>>> =
+        std::sync::Mutex::new((0..count).map(|_| None).collect());
+    let worker_count = count.min(4);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| loop {
+                let i = next_idx.fetch_add(1, Ordering::SeqCst);
+                if i >= count {
+                    break;
+                }
+                let res = import_single_media_path(&request.paths[i]);
+                if let Ok(mut guard) = slots.lock() {
+                    guard[i] = Some(res);
+                }
+            });
+        }
+    });
+
+    let results = slots.into_inner().unwrap_or_default();
+    let mut assets = Vec::with_capacity(count);
+    for slot in results {
+        if let Some(res) = slot {
+            assets.push(res?);
+        }
     }
 
     Ok(ImportMediaResponse { assets })
@@ -530,7 +646,8 @@ pub fn get_audio_waveform_sync(request: GetWaveformRequest) -> Result<GetWavefor
         ));
     }
 
-    let peaks = extract_waveform_peaks(&request.path, request.bins as usize);
+    let duration_ms = probe_media(&request.path).map(|m| m.duration_ms).unwrap_or(0);
+    let peaks = extract_waveform_peaks(&request.path, request.bins as usize, duration_ms);
     Ok(GetWaveformResponse { peaks })
 }
 

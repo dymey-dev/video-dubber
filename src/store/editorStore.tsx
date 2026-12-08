@@ -454,6 +454,12 @@ interface EditorContextValue {
   applyVoiceProfileToAllCaptions: (profileId: string) => void;
   pronunciationDict: PronunciationEntry[];
   addPronunciationEntry: (word: string, phonetic: string, matchCase?: boolean) => void;
+  updatePronunciationEntry: (
+    entryId: string,
+    word: string,
+    phonetic: string,
+    matchCase?: boolean
+  ) => void;
   removePronunciationEntry: (entryId: string) => void;
   setActiveTool: (tool: ToolTab) => void;
   setCurrentTimeMs: (ms: number) => void;
@@ -3221,6 +3227,29 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
+  const updatePronunciationEntry = useCallback(
+    (entryId: string, word: string, phonetic: string, matchCase?: boolean) => {
+      const cleanWord = word.trim();
+      const cleanPhonetic = phonetic.trim();
+      if (!cleanWord || !cleanPhonetic) return;
+      setPronunciationDict((prev) => {
+        const next = prev.map((e) =>
+          e.id === entryId
+            ? {
+                ...e,
+                word: cleanWord,
+                phonetic: cleanPhonetic,
+                matchCase: matchCase ?? e.matchCase,
+              }
+            : e
+        );
+        savePronunciationDict(next);
+        return next;
+      });
+    },
+    []
+  );
+
   const applyVoiceProfileToAllCaptions = useCallback(
     (profileId: string) => {
       commitProject((prev) => ({
@@ -3339,6 +3368,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     applyVoiceProfileToAllCaptions,
     pronunciationDict,
     addPronunciationEntry,
+    updatePronunciationEntry,
     removePronunciationEntry,
     setActiveTool,
     setCurrentTimeMs,

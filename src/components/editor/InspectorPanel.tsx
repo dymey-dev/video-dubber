@@ -63,7 +63,10 @@ interface InspectorPanelProps {
 }
 
 const FONT_FAMILIES = [
-  { value: "Inter", label: "Default (Inter)" },
+  { value: "Ubuntu, Google Sans", label: "Ubuntu + Google Sans" },
+  { value: "Ubuntu", label: "Ubuntu" },
+  { value: "Google Sans", label: "Google Sans" },
+  { value: "Inter", label: "Inter" },
   { value: "Georgia", label: "Georgia" },
   { value: "Courier New", label: "Courier New" },
   { value: "Impact", label: "Impact" },
@@ -866,11 +869,15 @@ function CaptionPronunciationTab({
     voiceProfiles,
     pronunciationDict,
     addPronunciationEntry,
+    updatePronunciationEntry,
     removePronunciationEntry,
     reportError,
   } = useEditor();
   const [wordInput, setWordInput] = useState("");
   const [phoneticInput, setPhoneticInput] = useState("");
+  const [editingEntryId, setEditingEntryId] = useState<string | null>(null);
+  const [editWord, setEditWord] = useState("");
+  const [editPhonetic, setEditPhonetic] = useState("");
   const [testingId, setTestingId] = useState<string | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
 
@@ -1009,45 +1016,118 @@ function CaptionPronunciationTab({
             No pronunciation rules yet.
           </p>
         ) : (
-          <div className="flex flex-col gap-1.5">
-            {pronunciationDict.map((entry) => (
-              <div
-                key={entry.id}
-                className="flex items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-1.5 text-xs"
-              >
-                <div className="flex min-w-0 flex-1 flex-col">
-                  <span className="truncate font-medium text-foreground">{entry.word}</span>
-                  <span className="truncate text-[11px] text-primary">→ {entry.phonetic}</span>
-                </div>
-                <div className="flex shrink-0 items-center gap-0.5">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-sm"
-                    disabled={testingId === entry.id}
-                    aria-label={`Preview ${entry.word}`}
-                    onClick={() => void handleTestSpeak(entry.id, entry.phonetic)}
-                    className="size-6"
+          <div className="flex max-h-56 flex-col gap-1.5 overflow-y-auto pr-1">
+            {pronunciationDict.map((entry) => {
+              const isEditing = editingEntryId === entry.id;
+              if (isEditing) {
+                const saveEdit = () => {
+                  if (!editWord.trim() || !editPhonetic.trim()) return;
+                  updatePronunciationEntry(entry.id, editWord, editPhonetic);
+                  setEditingEntryId(null);
+                };
+                return (
+                  <div
+                    key={entry.id}
+                    className="flex flex-col gap-1.5 rounded-md border border-ring bg-muted/60 p-2 text-xs"
                   >
-                    {testingId === entry.id ? (
-                      <Loader2Icon className="size-3 animate-spin" />
-                    ) : (
-                      <Volume2Icon className="size-3" />
-                    )}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label={`Remove ${entry.word}`}
-                    onClick={() => removePronunciationEntry(entry.id)}
-                    className="size-6 text-destructive hover:text-destructive"
-                  >
-                    <Trash2Icon className="size-3" />
-                  </Button>
+                    <Input
+                      aria-label="Edit original word"
+                      value={editWord}
+                      onChange={(e) => setEditWord(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") saveEdit();
+                        else if (e.key === "Escape") setEditingEntryId(null);
+                      }}
+                      className="h-7 text-xs"
+                      autoFocus
+                    />
+                    <Input
+                      aria-label="Edit phonetic spelling"
+                      value={editPhonetic}
+                      onChange={(e) => setEditPhonetic(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") saveEdit();
+                        else if (e.key === "Escape") setEditingEntryId(null);
+                      }}
+                      className="h-7 text-xs"
+                    />
+                    <div className="flex justify-end gap-1">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 px-2 text-[11px]"
+                        onClick={() => setEditingEntryId(null)}
+                      >
+                        Cancel
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        className="h-6 px-2 text-[11px]"
+                        disabled={!editWord.trim() || !editPhonetic.trim()}
+                        onClick={saveEdit}
+                      >
+                        Save
+                      </Button>
+                    </div>
+                  </div>
+                );
+              }
+
+              return (
+                <div
+                  key={entry.id}
+                  className="flex items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-1.5 text-xs"
+                >
+                  <div className="flex min-w-0 flex-1 flex-col">
+                    <span className="truncate font-medium text-foreground">{entry.word}</span>
+                    <span className="truncate text-[11px] text-primary">→ {entry.phonetic}</span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-0.5">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-sm"
+                      disabled={testingId === entry.id}
+                      aria-label={`Preview ${entry.word}`}
+                      onClick={() => void handleTestSpeak(entry.id, entry.phonetic)}
+                      className="size-6"
+                    >
+                      {testingId === entry.id ? (
+                        <Loader2Icon className="size-3 animate-spin" />
+                      ) : (
+                        <Volume2Icon className="size-3" />
+                      )}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label={`Edit ${entry.word}`}
+                      onClick={() => {
+                        setEditingEntryId(entry.id);
+                        setEditWord(entry.word);
+                        setEditPhonetic(entry.phonetic);
+                      }}
+                      className="size-6"
+                    >
+                      <PencilIcon className="size-3" />
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label={`Remove ${entry.word}`}
+                      onClick={() => removePronunciationEntry(entry.id)}
+                      className="size-6 text-destructive hover:text-destructive"
+                    >
+                      <Trash2Icon className="size-3" />
+                    </Button>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

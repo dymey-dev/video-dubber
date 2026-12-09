@@ -169,6 +169,7 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
     setShowCaptionsOnPreview,
     addAssetToTimeline,
     addEffectClip,
+    addFilterClip,
     libraryDrag,
     moveClip,
     trimClip,
@@ -206,6 +207,18 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const tracksContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!selectedClipId || !scrollRef.current) return;
+    const escaped =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(selectedClipId)
+        : selectedClipId.replace(/"/g, '\\"');
+    const clipEl = scrollRef.current.querySelector<HTMLElement>(
+      `[data-drop-clip-id="${escaped}"]`
+    );
+    clipEl?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [selectedClipId]);
   const trackRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const playheadRef = useRef<HTMLDivElement | null>(null);
   const timecodeRef = useRef<HTMLSpanElement | null>(null);
@@ -710,6 +723,46 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
 
   handleLibraryDropRef.current = ({ payload, clientX, clientY }) => {
     const els = document.elementsFromPoint(clientX, clientY);
+
+    if (payload.kind === "filter") {
+      // Dropped directly onto a video/image clip -> apply preset to that clip
+      const videoClipEl = els.find(
+        (el): el is HTMLElement =>
+          el instanceof HTMLElement &&
+          Boolean(el.dataset.dropClipId) &&
+          el.dataset.dropClipKind === "video"
+      );
+      if (videoClipEl?.dataset.dropClipId) {
+        updateClipProps(videoClipEl.dataset.dropClipId, {
+          videoProps: {
+            brightness: payload.preset.brightness,
+            contrast: payload.preset.contrast,
+            saturation: payload.preset.saturation,
+            temperature: payload.preset.temperature,
+            blur: payload.preset.blur ?? 0,
+          },
+        });
+        selectClip(videoClipEl.dataset.dropClipId);
+        return;
+      }
+
+      // Dropped onto Effects track / empty track space / timeline dropzone -> add as a filter clip
+      const trackEl = els.find(
+        (el): el is HTMLElement => el instanceof HTMLElement && Boolean(el.dataset.dropTrackId)
+      );
+      const dropzoneEl = els.find(
+        (el): el is HTMLElement =>
+          el instanceof HTMLElement && el.dataset.timelineDropzone === "true"
+      );
+      const anyClipEl = els.find(
+        (el): el is HTMLElement => el instanceof HTMLElement && Boolean(el.dataset.dropClipId)
+      );
+      if (trackEl || dropzoneEl || anyClipEl) {
+        const dropMs = project.clips.length === 0 ? 0 : clientXToMs(clientX);
+        addFilterClip(payload.preset, dropMs);
+      }
+      return;
+    }
 
     if (payload.kind === "effect") {
       const clipEl = els.find(

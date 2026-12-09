@@ -61,6 +61,8 @@ fn resolve_dimensions(aspect_ratio: AspectRatio, resolution: &str) -> (u32, u32)
         AspectRatio::Landscape16x9 => ((short_side * 16) / 9, short_side),
         AspectRatio::Square1x1 => (short_side, short_side),
         AspectRatio::Standard4x3 => ((short_side * 4) / 3, short_side),
+        AspectRatio::Wide2x1 => (short_side * 2, short_side),
+        AspectRatio::Portrait3x4 => (short_side, (short_side * 4) / 3),
     };
 
     // libx264 + yuv420p requires even width and height
@@ -536,6 +538,7 @@ fn export_project_with_progress(
                 && !vp.reduce_noise
                 && !vp.remove_flicker
                 && !vp.flip_horizontal
+                && !vp.flip_vertical
                 && !vp.reversed
                 && vp.crop_x <= 0.1
                 && vp.crop_y <= 0.1
@@ -732,6 +735,9 @@ fn export_project_with_progress(
             if vp.flip_horizontal {
                 let _ = write!(vchain, ",hflip");
             }
+            if vp.flip_vertical {
+                let _ = write!(vchain, ",vflip");
+            }
 
             if vp.stabilize {
                 let _ = write!(vchain, ",deshake");
@@ -826,10 +832,43 @@ fn export_project_with_progress(
                 continue;
             };
             let intensity = ep.blur.clamp(0.0, 100.0);
-            if intensity <= 0.1 {
+            if ep.effect_type != "filter" && intensity <= 0.1 {
                 continue;
             }
             let eff_filter = match ep.effect_type.as_str() {
+                "filter" => {
+                    let factor = ep.intensity.unwrap_or(100.0).clamp(0.0, 100.0) / 100.0;
+                    let b_val = ep.brightness.unwrap_or(0.0) * factor;
+                    let c_val = ep.contrast.unwrap_or(0.0) * factor;
+                    let s_val = ep.saturation.unwrap_or(0.0) * factor;
+                    let t_val = ep.temperature.unwrap_or(0.0) * factor;
+                    let scaled_blur = intensity * factor;
+                    let mut parts: Vec<String> = Vec::new();
+                    if b_val.abs() > 0.1 || c_val.abs() > 0.1 || s_val.abs() > 0.1 {
+                        let b = (b_val / 100.0).clamp(-1.0, 1.0);
+                        let c = (1.0 + c_val / 100.0).clamp(0.0, 2.0);
+                        let s = (1.0 + s_val / 100.0).clamp(0.0, 3.0);
+                        parts.push(format!("eq=brightness={:.3}:contrast={:.3}:saturation={:.3}", b, c, s));
+                    }
+                    if t_val.abs() > 0.1 {
+                        let t = (t_val / 200.0).clamp(-0.5, 0.5);
+                        let rs = (t * 0.45).clamp(-0.5, 0.5);
+                        let gs = (t * 0.12).clamp(-0.5, 0.5);
+                        let bs = (-t * 0.45).clamp(-0.5, 0.5);
+                        parts.push(format!("colorbalance=rs={:.3}:gs={:.3}:bs={:.3}", rs, gs, bs));
+                    }
+                    if scaled_blur > 0.1 {
+                        let sigma = (scaled_blur / 100.0) * 18.0 * short_side_scale;
+                        if sigma > 0.05 {
+                            parts.push(format!("gblur=sigma={:.2}", sigma));
+                        }
+                    }
+                    if parts.is_empty() {
+                        None
+                    } else {
+                        Some(parts.join(","))
+                    }
+                }
                 "blur" => {
                     let sigma = (intensity / 100.0) * 18.0 * short_side_scale;
                     if sigma > 0.05 {

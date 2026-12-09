@@ -1,14 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import {
+  CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
   ClipboardPasteIcon,
   CopyIcon,
   CopyPlusIcon,
+  CropIcon,
+  FlipHorizontal2Icon,
+  FlipVertical2Icon,
+  ImagePlusIcon,
   Loader2Icon,
+  Maximize2Icon,
+  Minimize2Icon,
   MoreHorizontalIcon,
   PauseIcon,
+  PictureInPicture2Icon,
   PlayIcon,
   RefreshCwIcon,
+  Repeat2Icon,
   ScissorsIcon,
   SkipBackIcon,
   Trash2Icon,
@@ -16,15 +27,8 @@ import {
 import type { AspectRatio } from "@/bindings/AspectRatio";
 import type { EffectClipProps } from "@/bindings/EffectClipProps";
 import type { VideoClipProps } from "@/bindings/VideoClipProps";
+import { CropDialog } from "@/components/editor/CropDialog";
 import { Button } from "@/components/ui/button";
-import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { hexToRgba } from "@/lib/captionPresets";
 import { isTauriRuntime } from "@/lib/commands";
@@ -32,11 +36,21 @@ import { clamp, formatTimecode } from "@/lib/timecode";
 import { cn } from "@/lib/utils";
 import { useEditor } from "@/store/editorStore";
 
-const ASPECT_RATIOS: { value: AspectRatio; label: string; ratio: number }[] = [
-  { value: "9:16", label: "9:16", ratio: 9 / 16 },
-  { value: "16:9", label: "16:9", ratio: 16 / 9 },
-  { value: "1:1", label: "1:1", ratio: 1 },
-  { value: "4:3", label: "4:3", ratio: 4 / 3 },
+const ASPECT_RATIOS: {
+  value: AspectRatio;
+  label: string;
+  subtitle?: string;
+  ratio: number;
+  iconW: number;
+  iconH: number;
+  group: "landscape" | "portrait";
+}[] = [
+  { value: "16:9", label: "16:9", subtitle: "YouTube ads", ratio: 16 / 9, iconW: 18, iconH: 11, group: "landscape" },
+  { value: "4:3", label: "4:3", subtitle: "LinkedIn ads, Facebook", ratio: 4 / 3, iconW: 16, iconH: 12, group: "landscape" },
+  { value: "2:1", label: "2:1", ratio: 2, iconW: 18, iconH: 9, group: "landscape" },
+  { value: "9:16", label: "9:16", subtitle: "TikTok, TikTok ads", ratio: 9 / 16, iconW: 11, iconH: 18, group: "portrait" },
+  { value: "1:1", label: "1:1", subtitle: "Instagram posts", ratio: 1, iconW: 14, iconH: 14, group: "portrait" },
+  { value: "3:4", label: "3:4", ratio: 3 / 4, iconW: 12, iconH: 16, group: "portrait" },
 ];
 
 type MaskProps = {
@@ -218,6 +232,92 @@ function buildVideoFilterCss(
   return parts.join(" ");
 }
 
+function buildEffectOverlayStyle(
+  ep: Pick<
+    EffectClipProps,
+    "effectType" | "blur" | "brightness" | "contrast" | "saturation" | "temperature" | "intensity"
+  >,
+  stageShort: number
+): React.CSSProperties | null {
+  if (ep.effectType !== "filter" && ep.blur <= 0) return null;
+  const intensity = clamp(ep.blur, 0, 100);
+  const overlayStyle: React.CSSProperties = {};
+  if (ep.effectType === "filter") {
+    const factor = clamp(ep.intensity ?? 100, 0, 100) / 100;
+    const filterCss = buildVideoFilterCss(
+      {
+        positionX: 0,
+        positionY: 0,
+        scale: 100,
+        rotation: 0,
+        opacity: 100,
+        brightness: (ep.brightness ?? 0) * factor,
+        contrast: (ep.contrast ?? 0) * factor,
+        saturation: (ep.saturation ?? 0) * factor,
+        temperature: (ep.temperature ?? 0) * factor,
+        blur: (ep.blur ?? 0) * factor,
+      },
+      stageShort
+    );
+    if (!filterCss) return null;
+    overlayStyle.backdropFilter = filterCss;
+    overlayStyle.WebkitBackdropFilter = filterCss;
+    return overlayStyle;
+  }
+  if (ep.effectType === "blur") {
+    const blurPx = (intensity / 100) * 22 * (stageShort / 720);
+    if (blurPx <= 0.05) return null;
+    const f = `blur(${blurPx.toFixed(1)}px)`;
+    overlayStyle.backdropFilter = f;
+    overlayStyle.WebkitBackdropFilter = f;
+    return overlayStyle;
+  }
+  if (ep.effectType === "pixelate") {
+    const blurPx = (intensity / 100) * 14 * (stageShort / 720);
+    const f = `blur(${Math.max(1.5, blurPx).toFixed(1)}px) contrast(1.12)`;
+    overlayStyle.backdropFilter = f;
+    overlayStyle.WebkitBackdropFilter = f;
+    overlayStyle.backgroundImage =
+      "linear-gradient(to right, rgba(255,255,255,0.06) 1px, transparent 1px), linear-gradient(to bottom, rgba(255,255,255,0.06) 1px, transparent 1px)";
+    const cell = Math.max(4, Math.round((intensity / 100) * 18));
+    overlayStyle.backgroundSize = `${cell}px ${cell}px`;
+    return overlayStyle;
+  }
+  if (ep.effectType === "grayscale") {
+    const f = `grayscale(${(intensity / 100).toFixed(2)})`;
+    overlayStyle.backdropFilter = f;
+    overlayStyle.WebkitBackdropFilter = f;
+    return overlayStyle;
+  }
+  if (ep.effectType === "sepia") {
+    const f = `sepia(${(intensity / 100).toFixed(2)})`;
+    overlayStyle.backdropFilter = f;
+    overlayStyle.WebkitBackdropFilter = f;
+    return overlayStyle;
+  }
+  if (ep.effectType === "invert") {
+    const f = `invert(${(intensity / 100).toFixed(2)})`;
+    overlayStyle.backdropFilter = f;
+    overlayStyle.WebkitBackdropFilter = f;
+    return overlayStyle;
+  }
+  if (ep.effectType === "vignette") {
+    const alpha = (intensity / 100) * 0.85;
+    overlayStyle.background = `radial-gradient(circle, rgba(0,0,0,0) 35%, rgba(0,0,0,${alpha.toFixed(
+      2
+    )}) 100%)`;
+    return overlayStyle;
+  }
+  if (ep.effectType === "sharpen") {
+    const c = 1 + (intensity / 100) * 0.25;
+    const f = `contrast(${c.toFixed(2)}) saturate(1.06)`;
+    overlayStyle.backdropFilter = f;
+    overlayStyle.WebkitBackdropFilter = f;
+    return overlayStyle;
+  }
+  return null;
+}
+
 export function PreviewCanvas() {
   const {
     project,
@@ -229,6 +329,7 @@ export function PreviewCanvas() {
     totalDurationMs,
     reverseProgress,
     showCaptionsOnPreview,
+    hoverPreviewEffect,
     setPreviewStageSize,
     setAspectRatio,
     setCurrentTimeMs,
@@ -238,9 +339,17 @@ export function PreviewCanvas() {
     cutClip,
     pasteClip,
     duplicateClip,
+    replaceClipMedia,
+    addOverlayMedia,
     hasClipboardClip,
     deleteClip,
     updateClipProps,
+    canvasTool,
+    setCanvasTool,
+    canvasZoom,
+    setCanvasZoom,
+    canvasPan,
+    setCanvasPan,
   } = useEditor();
 
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -262,8 +371,189 @@ export function PreviewCanvas() {
     y: false,
   });
   const [editingCaptionId, setEditingCaptionId] = useState<string | null>(null);
-  const [captionMenuOpenId, setCaptionMenuOpenId] = useState<string | null>(null);
+  const [isPanning, setIsPanning] = useState(false);
+  const [ratioMenuOpen, setRatioMenuOpen] = useState(false);
+  const ratioMenuRef = useRef<HTMLDivElement | null>(null);
+  const [captionMenu, setCaptionMenu] = useState<{
+    clipId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const captionMenuRef = useRef<HTMLDivElement | null>(null);
   const [captionBoxWidths, setCaptionBoxWidths] = useState<Record<string, number>>({});
+
+  useEffect(() => {
+    if (!ratioMenuOpen) return;
+    const onDown = (ev: MouseEvent) => {
+      if (ratioMenuRef.current && !ratioMenuRef.current.contains(ev.target as Node)) {
+        setRatioMenuOpen(false);
+      }
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setRatioMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [ratioMenuOpen]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (editingCaptionId) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      const key = e.key.toLowerCase();
+      if (!e.shiftKey) {
+        if (key === "v") {
+          setCanvasTool((curr) => (curr === "move" ? "none" : "move"));
+          return;
+        }
+        if (key === "h") {
+          setCanvasTool((curr) => (curr === "hand" ? "none" : "hand"));
+          return;
+        }
+      } else {
+        if (key === "f") {
+          e.preventDefault();
+          setCanvasZoom(100);
+          setCanvasPan({ x: 0, y: 0 });
+          return;
+        }
+        if (e.code === "Digit0" || e.key === ")") {
+          e.preventDefault();
+          setCanvasZoom(50);
+          return;
+        }
+        if (e.code === "Digit1" || e.key === "!") {
+          e.preventDefault();
+          setCanvasZoom(100);
+          return;
+        }
+        if (e.code === "Digit2" || e.key === "@") {
+          e.preventDefault();
+          setCanvasZoom(200);
+          return;
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [editingCaptionId]);
+
+  useEffect(() => {
+    if (!captionMenu) return;
+    const closeCaptionMenu = (ev: MouseEvent) => {
+      if (captionMenuRef.current && captionMenuRef.current.contains(ev.target as Node)) {
+        return;
+      }
+      setCaptionMenu(null);
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setCaptionMenu(null);
+    };
+    window.addEventListener("mousedown", closeCaptionMenu);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", closeCaptionMenu);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [captionMenu]);
+  const [videoContextMenu, setVideoContextMenu] = useState<{
+    clipId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [videoContextSubmenu, setVideoContextSubmenu] = useState<"flip" | "overlay" | null>(null);
+  const [overlayToolbarOpen, setOverlayToolbarOpen] = useState(false);
+  const [cropClipId, setCropClipId] = useState<string | null>(null);
+  const videoContextMenuRef = useRef<HTMLDivElement | null>(null);
+  const overlayPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setOverlayToolbarOpen(false);
+  }, [selectedClipId]);
+
+  useEffect(() => {
+    if (!overlayToolbarOpen) return;
+    const closeOverlay = (ev: MouseEvent) => {
+      if (
+        overlayPopoverRef.current &&
+        overlayPopoverRef.current.contains(ev.target as Node)
+      ) {
+        return;
+      }
+      setOverlayToolbarOpen(false);
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setOverlayToolbarOpen(false);
+    };
+    window.addEventListener("mousedown", closeOverlay);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", closeOverlay);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [overlayToolbarOpen]);
+
+  useEffect(() => {
+    if (!videoContextMenu) return;
+    const closeMenu = (ev: MouseEvent) => {
+      if (
+        videoContextMenuRef.current &&
+        videoContextMenuRef.current.contains(ev.target as Node)
+      ) {
+        return;
+      }
+      setVideoContextMenu(null);
+      setVideoContextSubmenu(null);
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setVideoContextMenu(null);
+        setVideoContextSubmenu(null);
+      }
+    };
+    window.addEventListener("mousedown", closeMenu);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", closeMenu);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [videoContextMenu]);
+
+  const openVideoContextMenuAt = (clipId: string, clientX: number, clientY: number) => {
+    selectClip(clipId);
+    const menuWidth = 212;
+    const menuHeight = 380;
+    const x = Math.min(clientX, window.innerWidth - menuWidth - 12);
+    const y = Math.min(clientY, window.innerHeight - menuHeight - 12);
+    setVideoContextMenu({
+      clipId,
+      x: Math.max(8, x),
+      y: Math.max(8, y),
+    });
+    setVideoContextSubmenu(null);
+    setOverlayToolbarOpen(false);
+  };
+
+  const openVideoContextMenu = (e: React.MouseEvent, clipId: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    openVideoContextMenuAt(clipId, e.clientX, e.clientY);
+  };
 
   const [activeVideoClipIds, setActiveVideoClipIds] = useState<string[]>(() => {
     const t = getCurrentTimeMs();
@@ -298,7 +588,7 @@ export function PreviewCanvas() {
 
     const computeSize = () => {
       const padX = 32;
-      const padY = 24;
+      const padY = 88;
       const availW = Math.max(120, el.clientWidth - padX);
       const availH = Math.max(120, el.clientHeight - padY);
 
@@ -485,15 +775,129 @@ export function PreviewCanvas() {
     };
   };
 
+  const findTopCaptionClipAtPoint = (clientX: number, clientY: number) => {
+    const stage = stageRef.current;
+    if (!stage) return null;
+    for (let i = activeCaptionClips.length - 1; i >= 0; i -= 1) {
+      const candidate = activeCaptionClips[i];
+      const escaped =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(candidate.id)
+          : candidate.id.replace(/"/g, '\\"');
+      const el = stage.querySelector<HTMLElement>(`[data-preview-caption-id="${escaped}"]`);
+      if (!el) continue;
+      const rect = el.getBoundingClientRect();
+      if (
+        clientX >= rect.left &&
+        clientX <= rect.right &&
+        clientY >= rect.top &&
+        clientY <= rect.bottom
+      ) {
+        return { clip: candidate, el };
+      }
+    }
+    return null;
+  };
+
+  const startCaptionMoveForClip = (
+    e: React.MouseEvent,
+    capClip: (typeof activeCaptionClips)[number],
+    targetEl?: HTMLElement | null
+  ) => {
+    const capProps = capClip.captionProps;
+    if (!capProps || editingCaptionId === capClip.id || e.button !== 0) return;
+    if ((e.target as HTMLElement).closest("[data-caption-action]")) return;
+    e.stopPropagation();
+    e.preventDefault();
+    setCaptionMenu(null);
+    selectClip(capClip.id);
+    if (canvasTool !== "move") return;
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origX = capProps.positionX ?? 0;
+    const origY = capProps.positionY ?? 0;
+    const stageRect = stageRef.current?.getBoundingClientRect();
+    const elRect = (targetEl ?? (e.currentTarget as HTMLElement)).getBoundingClientRect();
+    const origCenterOffsetY = stageRect
+      ? elRect.top + elRect.height / 2 - (stageRect.top + stageRect.height / 2)
+      : 0;
+    let latestX = origX;
+    let latestY = origY;
+    let moved = false;
+
+    const onMove = (ev: MouseEvent) => {
+      const z = canvasZoom / 100 || 1;
+      const dx = (ev.clientX - startX) / z;
+      const dy = (ev.clientY - startY) / z;
+      if (!moved && Math.hypot(dx, dy) < 2) return;
+      moved = true;
+      latestX = Math.round(origX + dx);
+      latestY = Math.round(origY + dy);
+      const snapX = Math.abs(latestX) <= 6;
+      const snapY = Boolean(stageRect) && Math.abs(origCenterOffsetY + dy) <= 6;
+      if (snapX) latestX = 0;
+      if (snapY) latestY = Math.round(origY - origCenterOffsetY);
+      setCenterGuides({ x: snapX, y: snapY });
+      updateClipProps(
+        capClip.id,
+        { captionProps: { positionX: latestX, positionY: latestY } },
+        false
+      );
+    };
+
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      setCenterGuides({ x: false, y: false });
+      if (moved) {
+        updateClipProps(
+          capClip.id,
+          { captionProps: { positionX: latestX, positionY: latestY } },
+          true
+        );
+      }
+    };
+
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const findTopLayerClipAtPoint = (clientX: number, clientY: number) => {
+    const stage = stageRef.current;
+    if (!stage) return null;
+    for (let i = activeVideoClips.length - 1; i >= 0; i -= 1) {
+      const candidate = activeVideoClips[i];
+      const escaped =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(candidate.id)
+          : candidate.id.replace(/"/g, '\\"');
+      const el = stage.querySelector<HTMLElement>(`[data-preview-layer-id="${escaped}"]`);
+      if (!el) continue;
+      const rect = el.getBoundingClientRect();
+      if (
+        clientX >= rect.left &&
+        clientX <= rect.right &&
+        clientY >= rect.top &&
+        clientY <= rect.bottom
+      ) {
+        return candidate;
+      }
+    }
+    return null;
+  };
+
   const startMoveDrag = (
     e: React.MouseEvent,
     targetClip = activeVideoClip
   ) => {
-    const targetVp = targetClip?.videoProps;
-    if (!targetClip || !targetVp || e.button !== 0) return;
+    if (!targetClip || e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
     selectClip(targetClip.id);
+    if (canvasTool !== "move") return;
+    const targetVp = targetClip.videoProps;
+    if (!targetVp) return;
 
     const clipId = targetClip.id;
     const startX = e.clientX;
@@ -505,8 +909,9 @@ export function PreviewCanvas() {
     let moved = false;
 
     const onMove = (ev: MouseEvent) => {
-      const dx = ev.clientX - startX;
-      const dy = ev.clientY - startY;
+      const z = canvasZoom / 100 || 1;
+      const dx = (ev.clientX - startX) / z;
+      const dy = (ev.clientY - startY) / z;
       if (!moved && Math.hypot(dx, dy) < 2) return;
       moved = true;
       latestX = Math.round(origX + dx);
@@ -608,42 +1013,166 @@ export function PreviewCanvas() {
       aria-label="Preview"
       className="flex min-w-0 flex-1 flex-col bg-preview-canvas select-none"
     >
-      {/* Top strip: Aspect ratio selector */}
+      {/* Top strip: Preview title + Aspect ratio */}
       <div className="flex h-10 shrink-0 items-center justify-between px-4">
         <span className="text-xs font-medium text-muted-foreground">Preview</span>
-        <div className="flex items-center gap-2">
-          <span className="text-xs text-muted-foreground">Ratio</span>
-          <Select
-            value={project.aspectRatio}
-            onValueChange={(val) => setAspectRatio(val as AspectRatio)}
-          >
-            <SelectTrigger aria-label="Aspect ratio" className="h-7 w-22 text-xs">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectGroup>
-                {ASPECT_RATIOS.map((item) => (
-                  <SelectItem key={item.value} value={item.value}>
-                    {item.label}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
-        </div>
+
+        {(() => {
+          const activeRatioItem =
+            ASPECT_RATIOS.find((r) => r.value === project.aspectRatio) ?? ASPECT_RATIOS[0];
+          const primaryVisualClip =
+            activeVideoClip ?? project.clips.find((c) => c.kind === "video") ?? null;
+          const primaryAsset = primaryVisualClip?.assetId
+            ? project.assets.find((a) => a.id === primaryVisualClip.assetId) ?? null
+            : null;
+          const natSize = primaryAsset ? naturalSizes[primaryAsset.id] : undefined;
+          const origW = natSize?.width ?? primaryAsset?.width ?? null;
+          const origH = natSize?.height ?? primaryAsset?.height ?? null;
+
+          const handleOriginalRatio = () => {
+            if (origW && origH && origW > 0 && origH > 0) {
+              const target = origW / origH;
+              let best = ASPECT_RATIOS[0];
+              let bestDiff = Math.abs(best.ratio - target);
+              for (const item of ASPECT_RATIOS) {
+                const diff = Math.abs(item.ratio - target);
+                if (diff < bestDiff) {
+                  best = item;
+                  bestDiff = diff;
+                }
+              }
+              setAspectRatio(best.value);
+            }
+            setRatioMenuOpen(false);
+          };
+
+          const renderRatioRows = (group: "landscape" | "portrait") =>
+            ASPECT_RATIOS.filter((r) => r.group === group).map((item) => {
+              const isSelected = project.aspectRatio === item.value;
+              return (
+                <button
+                  key={item.value}
+                  type="button"
+                  onClick={() => {
+                    setAspectRatio(item.value);
+                    setRatioMenuOpen(false);
+                  }}
+                  className="flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left hover:bg-accent hover:text-accent-foreground cursor-pointer"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="flex size-5 shrink-0 items-center justify-center">
+                      <span
+                        style={{ width: item.iconW, height: item.iconH }}
+                        className="rounded-[2px] border border-muted-foreground/70 bg-muted/60"
+                      />
+                    </div>
+                    <div className="flex flex-col min-w-0">
+                      <span className="text-xs font-medium text-foreground">{item.label}</span>
+                      {item.subtitle && (
+                        <span className="truncate text-[10px] text-muted-foreground">
+                          {item.subtitle}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  {isSelected && <CheckIcon className="size-3.5 shrink-0 text-primary" />}
+                </button>
+              );
+            });
+
+          return (
+            <div ref={ratioMenuRef} className="relative">
+              <button
+                type="button"
+                aria-label="Aspect ratio"
+                aria-expanded={ratioMenuOpen}
+                onClick={() => setRatioMenuOpen((v) => !v)}
+                className={cn(
+                  "flex h-7 items-center gap-1.5 rounded-md border border-border px-2 text-xs font-medium transition-colors cursor-pointer",
+                  ratioMenuOpen
+                    ? "bg-accent text-accent-foreground"
+                    : "bg-card text-foreground hover:bg-muted"
+                )}
+              >
+                <span
+                  style={{
+                    width: Math.round(activeRatioItem.iconW * 0.78),
+                    height: Math.round(activeRatioItem.iconH * 0.78),
+                  }}
+                  className="rounded-[2px] border border-muted-foreground/80 bg-muted/60"
+                />
+                <span>{activeRatioItem.label}</span>
+                <ChevronDownIcon className="size-3 text-muted-foreground" />
+              </button>
+
+              {ratioMenuOpen && (
+                <div className="absolute top-9 right-0 z-50 w-60 rounded-xl border border-border bg-popover p-1.5 text-popover-foreground shadow-xl">
+                  <button
+                    type="button"
+                    disabled={!origW || !origH}
+                    onClick={handleOriginalRatio}
+                    className="flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left text-xs font-medium hover:bg-accent hover:text-accent-foreground disabled:opacity-45 cursor-pointer disabled:cursor-default"
+                  >
+                    <div className="flex size-5 shrink-0 items-center justify-center">
+                      <span className="size-3.5 rounded-[2px] border border-dashed border-muted-foreground/80" />
+                    </div>
+                    <span>Original aspect ratio</span>
+                  </button>
+
+                  <div className="my-1.5 h-px bg-border" />
+                  <div className="flex flex-col gap-0.5">{renderRatioRows("landscape")}</div>
+                  <div className="my-1.5 h-px bg-border" />
+                  <div className="flex flex-col gap-0.5">{renderRatioRows("portrait")}</div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </div>
 
       {/* Center canvas */}
       <div
         ref={containerRef}
-        className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden p-3"
+        className={cn(
+          "relative flex min-h-0 flex-1 items-center justify-center overflow-hidden px-4 py-11",
+          canvasTool === "hand" && (isPanning ? "cursor-grabbing" : "cursor-grab")
+        )}
+        onMouseDownCapture={(e) => {
+          if (canvasTool !== "hand" || e.button !== 0) return;
+          e.preventDefault();
+          e.stopPropagation();
+          setIsPanning(true);
+          const startX = e.clientX;
+          const startY = e.clientY;
+          const origPan = { ...canvasPan };
+          const onMove = (ev: MouseEvent) => {
+            setCanvasPan({
+              x: Math.round(origPan.x + (ev.clientX - startX)),
+              y: Math.round(origPan.y + (ev.clientY - startY)),
+            });
+          };
+          const onUp = () => {
+            setIsPanning(false);
+            window.removeEventListener("mousemove", onMove);
+            window.removeEventListener("mouseup", onUp);
+          };
+          window.addEventListener("mousemove", onMove);
+          window.addEventListener("mouseup", onUp);
+        }}
         onClick={(e) => {
+          if (canvasTool === "hand") return;
           if (e.target === e.currentTarget) {
             selectClip(null);
           }
         }}
       >
-        <div className="relative flex flex-col items-center">
+        <div
+          style={{
+            transform: `translate(${canvasPan.x}px, ${canvasPan.y}px) scale(${canvasZoom / 100})`,
+            transformOrigin: "center center",
+          }}
+          className="relative flex flex-col items-center"
+        >
           {/* Aspect-ratio locked frame */}
           <div
             ref={stageRef}
@@ -652,11 +1181,11 @@ export function PreviewCanvas() {
           >
             {/* Clipped media & caption stage */}
             <div
-              className="relative flex size-full items-center justify-center overflow-hidden rounded-sm border border-border bg-black transition-shadow"
+              className="relative isolate z-0 flex size-full items-center justify-center overflow-hidden rounded-sm border border-border bg-black transition-shadow"
               onClick={(e) => {
                 if (e.target === e.currentTarget) {
                   setEditingCaptionId(null);
-                  setCaptionMenuOpenId(null);
+                  setCaptionMenu(null);
                   selectClip(null);
                 }
               }}
@@ -683,6 +1212,7 @@ export function PreviewCanvas() {
                     return (
                       <img
                         key={layerClip.id}
+                        data-preview-layer-id={layerClip.id}
                         src={
                           layerAsset.kind === "image"
                             ? layerSrc
@@ -703,6 +1233,8 @@ export function PreviewCanvas() {
                           }
                         }}
                         onMouseDown={(e) => startMoveDrag(e, layerClip)}
+                        onClick={(e) => e.stopPropagation()}
+                        onContextMenu={(e) => openVideoContextMenu(e, layerClip.id)}
                         style={{
                           width: layerSize.width,
                           height: layerSize.height,
@@ -714,7 +1246,9 @@ export function PreviewCanvas() {
                             layerVp?.positionY ?? 0
                           }px) scale(${
                             ((layerVp?.scale ?? 100) / 100) * (layerVp?.flipHorizontal ? -1 : 1)
-                          }, ${(layerVp?.scale ?? 100) / 100}) rotate(${
+                          }, ${
+                            ((layerVp?.scale ?? 100) / 100) * (layerVp?.flipVertical ? -1 : 1)
+                          }) rotate(${
                             layerVp?.rotation ?? 0
                           }deg)`,
                           ...buildVideoMaskCss(layerVp, layerSize.width, layerSize.height),
@@ -727,6 +1261,7 @@ export function PreviewCanvas() {
                   return (
                     <video
                       key={layerClip.id}
+                      data-preview-layer-id={layerClip.id}
                       ref={(el) => {
                         if (el) videoRefs.current.set(layerClip.id, el);
                         else videoRefs.current.delete(layerClip.id);
@@ -769,6 +1304,8 @@ export function PreviewCanvas() {
                       }}
                       onError={() => setVideoErrorAssetId(layerAsset.id)}
                       onMouseDown={(e) => startMoveDrag(e, layerClip)}
+                      onClick={(e) => e.stopPropagation()}
+                      onContextMenu={(e) => openVideoContextMenu(e, layerClip.id)}
                       style={{
                         width: layerSize.width,
                         height: layerSize.height,
@@ -780,7 +1317,9 @@ export function PreviewCanvas() {
                           layerVp?.positionY ?? 0
                         }px) scale(${
                           ((layerVp?.scale ?? 100) / 100) * (layerVp?.flipHorizontal ? -1 : 1)
-                        }, ${(layerVp?.scale ?? 100) / 100}) rotate(${
+                        }, ${
+                          ((layerVp?.scale ?? 100) / 100) * (layerVp?.flipVertical ? -1 : 1)
+                        }) rotate(${
                           layerVp?.rotation ?? 0
                         }deg)`,
                         ...buildVideoMaskCss(layerVp, layerSize.width, layerSize.height),
@@ -795,53 +1334,42 @@ export function PreviewCanvas() {
                 </div>
               )}
 
-              {/* Standalone effect overlays (Blur, Pixelate, Grayscale, Sepia, Invert, Vignette, Sharpen) */}
+              {/* Live hover preview when hovering over Effect or Filter cards (applies only to media clips) */}
+              {hoverPreviewEffect && activeVideoClips.length > 0 && (() => {
+                const stageShort = Math.min(stageSize.width, stageSize.height);
+                const hoverStyle = buildEffectOverlayStyle(
+                  hoverPreviewEffect.kind === "filter"
+                    ? {
+                        effectType: "filter",
+                        blur: hoverPreviewEffect.preset.blur ?? 0,
+                        brightness: hoverPreviewEffect.preset.brightness,
+                        contrast: hoverPreviewEffect.preset.contrast,
+                        saturation: hoverPreviewEffect.preset.saturation,
+                        temperature: hoverPreviewEffect.preset.temperature,
+                        intensity: 100,
+                      }
+                    : {
+                        effectType: hoverPreviewEffect.effectType,
+                        blur: hoverPreviewEffect.blur,
+                      },
+                  stageShort
+                );
+                if (!hoverStyle) return null;
+                return (
+                  <div
+                    style={hoverStyle}
+                    className="pointer-events-none absolute inset-0"
+                  />
+                );
+              })()}
+
+              {/* Standalone effect & filter overlays (Blur, Pixelate, Grayscale, Sepia, Invert, Vignette, Sharpen, Filter Presets) */}
               {activeEffectClips.map((effClip) => {
                 const ep = effClip.effectProps;
-                if (!ep || ep.blur <= 0) return null;
-                const intensity = clamp(ep.blur, 0, 100);
+                if (!ep) return null;
                 const stageShort = Math.min(stageSize.width, stageSize.height);
-                const overlayStyle: React.CSSProperties = {};
-                if (ep.effectType === "blur") {
-                  const blurPx = (intensity / 100) * 22 * (stageShort / 720);
-                  if (blurPx <= 0.05) return null;
-                  const f = `blur(${blurPx.toFixed(1)}px)`;
-                  overlayStyle.backdropFilter = f;
-                  overlayStyle.WebkitBackdropFilter = f;
-                } else if (ep.effectType === "pixelate") {
-                  const blurPx = (intensity / 100) * 14 * (stageShort / 720);
-                  const f = `blur(${Math.max(1.5, blurPx).toFixed(1)}px) contrast(1.12)`;
-                  overlayStyle.backdropFilter = f;
-                  overlayStyle.WebkitBackdropFilter = f;
-                  overlayStyle.backgroundImage =
-                    "linear-gradient(to right, rgba(255,255,255,0.06) 1px, transparent 1px), linear-gradient(to bottom, rgba(255,255,255,0.06) 1px, transparent 1px)";
-                  const cell = Math.max(4, Math.round((intensity / 100) * 18));
-                  overlayStyle.backgroundSize = `${cell}px ${cell}px`;
-                } else if (ep.effectType === "grayscale") {
-                  const f = `grayscale(${(intensity / 100).toFixed(2)})`;
-                  overlayStyle.backdropFilter = f;
-                  overlayStyle.WebkitBackdropFilter = f;
-                } else if (ep.effectType === "sepia") {
-                  const f = `sepia(${(intensity / 100).toFixed(2)})`;
-                  overlayStyle.backdropFilter = f;
-                  overlayStyle.WebkitBackdropFilter = f;
-                } else if (ep.effectType === "invert") {
-                  const f = `invert(${(intensity / 100).toFixed(2)})`;
-                  overlayStyle.backdropFilter = f;
-                  overlayStyle.WebkitBackdropFilter = f;
-                } else if (ep.effectType === "vignette") {
-                  const alpha = (intensity / 100) * 0.85;
-                  overlayStyle.background = `radial-gradient(circle, rgba(0,0,0,0) 35%, rgba(0,0,0,${alpha.toFixed(
-                    2
-                  )}) 100%)`;
-                } else if (ep.effectType === "sharpen") {
-                  const c = 1 + (intensity / 100) * 0.25;
-                  const f = `contrast(${c.toFixed(2)}) saturate(1.06)`;
-                  overlayStyle.backdropFilter = f;
-                  overlayStyle.WebkitBackdropFilter = f;
-                } else {
-                  return null;
-                }
+                const overlayStyle = buildEffectOverlayStyle(ep, stageShort);
+                if (!overlayStyle) return null;
                 const maskCss = buildVideoMaskCss(ep, stageSize.width, stageSize.height);
                 const isEffSelected = selectedClipId === effClip.id;
                 const box =
@@ -994,7 +1522,6 @@ export function PreviewCanvas() {
                 if (!showCaptionsOnPreview && !capProps.isText) return null;
                 const isCapSelected = selectedClipId === capClip.id;
                 const isCapEditing = editingCaptionId === capClip.id;
-                const isMenuOpen = captionMenuOpenId === capClip.id;
                 const computedFontPx = Math.max(
                   8,
                   Math.round(
@@ -1023,60 +1550,7 @@ export function PreviewCanvas() {
                 })();
 
                 const startCaptionMove = (e: React.MouseEvent<HTMLDivElement>) => {
-                  if (isCapEditing || e.button !== 0) return;
-                  if ((e.target as HTMLElement).closest("[data-caption-action]")) return;
-                  e.stopPropagation();
-                  e.preventDefault();
-                  setCaptionMenuOpenId(null);
-                  selectClip(capClip.id);
-
-                  const startX = e.clientX;
-                  const startY = e.clientY;
-                  const origX = capProps.positionX ?? 0;
-                  const origY = capProps.positionY ?? 0;
-                  const stageRect = stageRef.current?.getBoundingClientRect();
-                  const elRect = e.currentTarget.getBoundingClientRect();
-                  const origCenterOffsetY = stageRect
-                    ? elRect.top + elRect.height / 2 - (stageRect.top + stageRect.height / 2)
-                    : 0;
-                  let latestX = origX;
-                  let latestY = origY;
-                  let moved = false;
-
-                  const onMove = (ev: MouseEvent) => {
-                    const dx = ev.clientX - startX;
-                    const dy = ev.clientY - startY;
-                    if (!moved && Math.hypot(dx, dy) < 2) return;
-                    moved = true;
-                    latestX = Math.round(origX + dx);
-                    latestY = Math.round(origY + dy);
-                    const snapX = Math.abs(latestX) <= 6;
-                    const snapY = Boolean(stageRect) && Math.abs(origCenterOffsetY + dy) <= 6;
-                    if (snapX) latestX = 0;
-                    if (snapY) latestY = Math.round(origY - origCenterOffsetY);
-                    setCenterGuides({ x: snapX, y: snapY });
-                    updateClipProps(
-                      capClip.id,
-                      { captionProps: { positionX: latestX, positionY: latestY } },
-                      false
-                    );
-                  };
-
-                  const onUp = () => {
-                    window.removeEventListener("mousemove", onMove);
-                    window.removeEventListener("mouseup", onUp);
-                    setCenterGuides({ x: false, y: false });
-                    if (moved) {
-                      updateClipProps(
-                        capClip.id,
-                        { captionProps: { positionX: latestX, positionY: latestY } },
-                        true
-                      );
-                    }
-                  };
-
-                  window.addEventListener("mousemove", onMove);
-                  window.addEventListener("mouseup", onUp);
+                  startCaptionMoveForClip(e, capClip, e.currentTarget);
                 };
 
                 const startCaptionScale = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -1176,11 +1650,13 @@ export function PreviewCanvas() {
                 return (
                   <div
                     key={capClip.id}
+                    data-preview-caption-id={capClip.id}
                     onMouseDown={startCaptionMove}
+                    onClick={(e) => e.stopPropagation()}
                     onDoubleClick={(e) => {
                       e.stopPropagation();
                       selectClip(capClip.id);
-                      setCaptionMenuOpenId(null);
+                      setCaptionMenu(null);
                       setEditingCaptionId(capClip.id);
                     }}
                     style={{
@@ -1304,7 +1780,7 @@ export function PreviewCanvas() {
                             onClick={(e) => {
                               e.stopPropagation();
                               duplicateClip(capClip.id);
-                              setCaptionMenuOpenId(null);
+                              setCaptionMenu(null);
                             }}
                             className="flex size-6 items-center justify-center rounded-md hover:bg-muted cursor-pointer"
                           >
@@ -1316,99 +1792,23 @@ export function PreviewCanvas() {
                             aria-label="More text actions"
                             onClick={(e) => {
                               e.stopPropagation();
-                              setCaptionMenuOpenId((curr) =>
-                                curr === capClip.id ? null : capClip.id
-                              );
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              setCaptionMenu((curr) => {
+                                if (curr?.clipId === capClip.id) return null;
+                                const menuW = 196;
+                                const menuH = 190;
+                                const x = Math.min(
+                                  Math.max(8, rect.left + rect.width / 2 - menuW / 2),
+                                  window.innerWidth - menuW - 8
+                                );
+                                const y = Math.min(rect.bottom + 6, window.innerHeight - menuH - 8);
+                                return { clipId: capClip.id, x, y };
+                              });
                             }}
                             className="flex size-6 items-center justify-center rounded-md hover:bg-muted cursor-pointer"
                           >
                             <MoreHorizontalIcon className="size-3.5" />
                           </button>
-
-                          {isMenuOpen && (
-                            <div
-                              role="menu"
-                              onClick={(e) => e.stopPropagation()}
-                              className="absolute top-8 left-1/2 z-40 w-48 -translate-x-1/2 rounded-xl border border-border bg-card p-1 text-xs font-medium text-foreground shadow-xl"
-                            >
-                              <button
-                                type="button"
-                                role="menuitem"
-                                onClick={() => {
-                                  copyClip(capClip.id);
-                                  setCaptionMenuOpenId(null);
-                                }}
-                                className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 hover:bg-muted cursor-pointer"
-                              >
-                                <span className="flex items-center gap-2">
-                                  <CopyIcon className="size-3.5" />
-                                  <span>Copy</span>
-                                </span>
-                                <span className="text-[10px] text-muted-foreground">Ctrl C</span>
-                              </button>
-                              <button
-                                type="button"
-                                role="menuitem"
-                                onClick={() => {
-                                  cutClip(capClip.id);
-                                  setCaptionMenuOpenId(null);
-                                }}
-                                className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 hover:bg-muted cursor-pointer"
-                              >
-                                <span className="flex items-center gap-2">
-                                  <ScissorsIcon className="size-3.5" />
-                                  <span>Cut</span>
-                                </span>
-                                <span className="text-[10px] text-muted-foreground">Ctrl X</span>
-                              </button>
-                              <button
-                                type="button"
-                                role="menuitem"
-                                disabled={!hasClipboardClip}
-                                onClick={() => {
-                                  pasteClip(capClip.startMs + capClip.durationMs);
-                                  setCaptionMenuOpenId(null);
-                                }}
-                                className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 hover:bg-muted disabled:opacity-40 cursor-pointer disabled:cursor-default"
-                              >
-                                <span className="flex items-center gap-2">
-                                  <ClipboardPasteIcon className="size-3.5" />
-                                  <span>Paste</span>
-                                </span>
-                                <span className="text-[10px] text-muted-foreground">Ctrl V</span>
-                              </button>
-                              <button
-                                type="button"
-                                role="menuitem"
-                                onClick={() => {
-                                  duplicateClip(capClip.id);
-                                  setCaptionMenuOpenId(null);
-                                }}
-                                className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 hover:bg-muted cursor-pointer"
-                              >
-                                <span className="flex items-center gap-2">
-                                  <CopyPlusIcon className="size-3.5" />
-                                  <span>Duplicate</span>
-                                </span>
-                                <span className="text-[10px] text-muted-foreground">Ctrl D</span>
-                              </button>
-                              <button
-                                type="button"
-                                role="menuitem"
-                                onClick={() => {
-                                  deleteClip(capClip.id);
-                                  setCaptionMenuOpenId(null);
-                                }}
-                                className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-destructive hover:bg-destructive/10 cursor-pointer"
-                              >
-                                <span className="flex items-center gap-2">
-                                  <Trash2Icon className="size-3.5" />
-                                  <span>Delete</span>
-                                </span>
-                                <span className="text-[10px] text-muted-foreground">Backspace</span>
-                              </button>
-                            </div>
-                          )}
                         </div>
                       </>
                     )}
@@ -1435,7 +1835,20 @@ export function PreviewCanvas() {
                     transform: `translate(${vp.positionX}px, ${vp.positionY}px) rotate(${vp.rotation}deg)`,
                   }}
                   className="pointer-events-auto relative border-2 border-ring cursor-move"
-                  onMouseDown={startMoveDrag}
+                  onMouseDown={(e) => {
+                    const hitCap = findTopCaptionClipAtPoint(e.clientX, e.clientY);
+                    if (hitCap) {
+                      startCaptionMoveForClip(e, hitCap.clip, hitCap.el);
+                      return;
+                    }
+                    const hitClip = findTopLayerClipAtPoint(e.clientX, e.clientY) ?? activeVideoClip;
+                    startMoveDrag(e, hitClip);
+                  }}
+                  onClick={(e) => e.stopPropagation()}
+                  onContextMenu={(e) => {
+                    const hitClip = findTopLayerClipAtPoint(e.clientX, e.clientY) ?? activeVideoClip;
+                    openVideoContextMenu(e, hitClip.id);
+                  }}
                 >
                   {/* Top-left scale handle */}
                   <div
@@ -1479,6 +1892,227 @@ export function PreviewCanvas() {
                   >
                     <RefreshCwIcon className="size-3.5" />
                   </button>
+
+                  {/* Top floating quick toolbar */}
+                  {(() => {
+                    const fillScalePct = Math.max(
+                      100,
+                      Math.max(
+                        stageSize.width / Math.max(1, mediaBaseSize.width),
+                        stageSize.height / Math.max(1, mediaBaseSize.height)
+                      ) * 100
+                    );
+                    const isFilled =
+                      fillScalePct > 101 &&
+                      Math.abs((vp.scale ?? 100) - fillScalePct) <= 2 &&
+                      Math.abs(vp.positionX) <= 2 &&
+                      Math.abs(vp.positionY) <= 2;
+
+                    const applyQuickOverlayCorner = (
+                      corner: "bottom-right" | "bottom-left" | "top-left" | "top-right"
+                    ) => {
+                      const pipScale = 35;
+                      const margin = 12;
+                      const offsetX = Math.max(
+                        0,
+                        (stageSize.width - mediaBaseSize.width * (pipScale / 100)) / 2 - margin
+                      );
+                      const offsetY = Math.max(
+                        0,
+                        (stageSize.height - mediaBaseSize.height * (pipScale / 100)) / 2 - margin
+                      );
+                      updateClipProps(activeVideoClip.id, {
+                        videoProps: {
+                          scale: pipScale,
+                          positionX: corner.endsWith("right")
+                            ? Math.round(offsetX)
+                            : -Math.round(offsetX),
+                          positionY: corner.startsWith("bottom")
+                            ? Math.round(offsetY)
+                            : -Math.round(offsetY),
+                        },
+                      });
+                      setOverlayToolbarOpen(false);
+                    };
+
+                    const gizmoTopInStage = (stageSize.height - gizmoHeight) / 2 + vp.positionY;
+                    const toolbarTopPx = Math.max(-40, 6 - (44 + gizmoTopInStage));
+
+                    return (
+                      <div
+                        style={{ top: toolbarTopPx }}
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={(e) => e.stopPropagation()}
+                        className="absolute left-1/2 z-30 flex -translate-x-1/2 items-center gap-0.5 rounded-xl border border-border bg-card/95 px-1.5 py-1 text-foreground shadow-lg backdrop-blur-sm"
+                      >
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <button
+                              type="button"
+                              aria-label="Add overlay"
+                              onClick={() => void addOverlayMedia(activeVideoClip.startMs)}
+                              className="flex size-7 items-center justify-center rounded-lg hover:bg-accent hover:text-accent-foreground cursor-pointer"
+                            >
+                              <ImagePlusIcon className="size-3.5" />
+                            </button>
+                          </TooltipTrigger>
+                          <TooltipContent>Add overlay</TooltipContent>
+                        </Tooltip>
+
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <button
+                              type="button"
+                              aria-label={isFilled ? "Fit screen" : "Fill screen"}
+                              onClick={() => {
+                                if (isFilled) {
+                                  updateClipProps(activeVideoClip.id, {
+                                    videoProps: { scale: 100, positionX: 0, positionY: 0 },
+                                  });
+                                } else {
+                                  updateClipProps(activeVideoClip.id, {
+                                    videoProps: {
+                                      scale: Number(fillScalePct.toFixed(1)),
+                                      positionX: 0,
+                                      positionY: 0,
+                                    },
+                                  });
+                                }
+                              }}
+                              className={cn(
+                                "flex size-7 items-center justify-center rounded-lg cursor-pointer",
+                                isFilled
+                                  ? "bg-accent text-accent-foreground"
+                                  : "hover:bg-accent hover:text-accent-foreground"
+                              )}
+                            >
+                              {isFilled ? (
+                                <Minimize2Icon className="size-3.5" />
+                              ) : (
+                                <Maximize2Icon className="size-3.5" />
+                              )}
+                            </button>
+                          </TooltipTrigger>
+                          <TooltipContent>{isFilled ? "Fit screen" : "Fill screen"}</TooltipContent>
+                        </Tooltip>
+
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <button
+                              type="button"
+                              aria-label="Crop"
+                              onClick={() => setCropClipId(activeVideoClip.id)}
+                              className="flex size-7 items-center justify-center rounded-lg hover:bg-accent hover:text-accent-foreground cursor-pointer"
+                            >
+                              <CropIcon className="size-3.5" />
+                            </button>
+                          </TooltipTrigger>
+                          <TooltipContent>Crop</TooltipContent>
+                        </Tooltip>
+
+                        <div ref={overlayPopoverRef} className="relative">
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <button
+                                type="button"
+                                aria-label="Overlay position"
+                                aria-expanded={overlayToolbarOpen}
+                                onClick={() => setOverlayToolbarOpen((v) => !v)}
+                                className={cn(
+                                  "flex h-7 items-center gap-0.5 rounded-lg px-1.5 cursor-pointer",
+                                  overlayToolbarOpen
+                                    ? "bg-accent text-accent-foreground"
+                                    : "hover:bg-accent hover:text-accent-foreground"
+                                )}
+                              >
+                                <PictureInPicture2Icon className="size-3.5" />
+                                <ChevronDownIcon className="size-3 text-muted-foreground" />
+                              </button>
+                            </TooltipTrigger>
+                            <TooltipContent>Overlay</TooltipContent>
+                          </Tooltip>
+
+                          {overlayToolbarOpen && (
+                            <div className="absolute top-9 right-0 z-40 flex items-center gap-0.5 rounded-xl border border-border bg-popover p-1 text-popover-foreground shadow-xl">
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <button
+                                    type="button"
+                                    aria-label="Bottom right"
+                                    onClick={() => applyQuickOverlayCorner("bottom-right")}
+                                    className="flex size-7 items-center justify-center rounded-lg hover:bg-accent hover:text-accent-foreground cursor-pointer"
+                                  >
+                                    <PictureInPicture2Icon className="size-3.5" />
+                                  </button>
+                                </TooltipTrigger>
+                                <TooltipContent>Bottom right</TooltipContent>
+                              </Tooltip>
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <button
+                                    type="button"
+                                    aria-label="Bottom left"
+                                    onClick={() => applyQuickOverlayCorner("bottom-left")}
+                                    className="flex size-7 items-center justify-center rounded-lg hover:bg-accent hover:text-accent-foreground cursor-pointer"
+                                  >
+                                    <PictureInPicture2Icon className="size-3.5 -scale-x-100" />
+                                  </button>
+                                </TooltipTrigger>
+                                <TooltipContent>Bottom left</TooltipContent>
+                              </Tooltip>
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <button
+                                    type="button"
+                                    aria-label="Top left"
+                                    onClick={() => applyQuickOverlayCorner("top-left")}
+                                    className="flex size-7 items-center justify-center rounded-lg hover:bg-accent hover:text-accent-foreground cursor-pointer"
+                                  >
+                                    <PictureInPicture2Icon className="size-3.5 -scale-x-100 -scale-y-100" />
+                                  </button>
+                                </TooltipTrigger>
+                                <TooltipContent>Top left</TooltipContent>
+                              </Tooltip>
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <button
+                                    type="button"
+                                    aria-label="Top right"
+                                    onClick={() => applyQuickOverlayCorner("top-right")}
+                                    className="flex size-7 items-center justify-center rounded-lg hover:bg-accent hover:text-accent-foreground cursor-pointer"
+                                  >
+                                    <PictureInPicture2Icon className="size-3.5 -scale-y-100" />
+                                  </button>
+                                </TooltipTrigger>
+                                <TooltipContent>Top right</TooltipContent>
+                              </Tooltip>
+                            </div>
+                          )}
+                        </div>
+
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <button
+                              type="button"
+                              aria-label="More options"
+                              onClick={(e) => {
+                                const rect = e.currentTarget.getBoundingClientRect();
+                                openVideoContextMenuAt(
+                                  activeVideoClip.id,
+                                  rect.right - 208,
+                                  rect.bottom + 6
+                                );
+                              }}
+                              className="flex size-7 items-center justify-center rounded-lg hover:bg-accent hover:text-accent-foreground cursor-pointer"
+                            >
+                              <MoreHorizontalIcon className="size-3.5" />
+                            </button>
+                          </TooltipTrigger>
+                          <TooltipContent>More options</TooltipContent>
+                        </Tooltip>
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
             )}
@@ -1544,6 +2178,462 @@ export function PreviewCanvas() {
           <span className="text-muted-foreground">{formatTimecode(totalDurationMs)}</span>
         </div>
       </div>
+
+      {/* Caption / Text floating actions menu (fixed so stage overflow never clips it) */}
+      {captionMenu && (() => {
+        const capClip = project.clips.find((c) => c.id === captionMenu.clipId);
+        if (!capClip) return null;
+        return (
+          <div
+            ref={captionMenuRef}
+            role="menu"
+            style={{ left: captionMenu.x, top: captionMenu.y }}
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+            className="fixed z-50 w-48 rounded-xl border border-border bg-popover p-1.5 text-xs font-medium text-popover-foreground shadow-xl"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                copyClip(capClip.id);
+                setCaptionMenu(null);
+              }}
+              className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 hover:bg-accent hover:text-accent-foreground cursor-pointer"
+            >
+              <span className="flex items-center gap-2">
+                <CopyIcon className="size-3.5" />
+                <span>Copy</span>
+              </span>
+              <span className="rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                Ctrl C
+              </span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                cutClip(capClip.id);
+                setCaptionMenu(null);
+              }}
+              className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 hover:bg-accent hover:text-accent-foreground cursor-pointer"
+            >
+              <span className="flex items-center gap-2">
+                <ScissorsIcon className="size-3.5" />
+                <span>Cut</span>
+              </span>
+              <span className="rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                Ctrl X
+              </span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={!hasClipboardClip}
+              onClick={() => {
+                pasteClip(capClip.startMs + capClip.durationMs);
+                setCaptionMenu(null);
+              }}
+              className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 hover:bg-accent hover:text-accent-foreground disabled:opacity-40 cursor-pointer disabled:cursor-default"
+            >
+              <span className="flex items-center gap-2">
+                <ClipboardPasteIcon className="size-3.5" />
+                <span>Paste</span>
+              </span>
+              <span className="rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                Ctrl V
+              </span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                duplicateClip(capClip.id);
+                setCaptionMenu(null);
+              }}
+              className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 hover:bg-accent hover:text-accent-foreground cursor-pointer"
+            >
+              <span className="flex items-center gap-2">
+                <CopyPlusIcon className="size-3.5" />
+                <span>Duplicate</span>
+              </span>
+              <span className="rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                Ctrl D
+              </span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                deleteClip(capClip.id);
+                setCaptionMenu(null);
+              }}
+              className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-destructive hover:bg-destructive/10 cursor-pointer"
+            >
+              <span className="flex items-center gap-2">
+                <Trash2Icon className="size-3.5" />
+                <span>Delete</span>
+              </span>
+              <span className="rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                Backspace
+              </span>
+            </button>
+          </div>
+        );
+      })()}
+
+      {/* Video / Image preview context menu */}
+      {videoContextMenu && (() => {
+        const menuClip = project.clips.find(
+          (c) => c.id === videoContextMenu.clipId && c.kind === "video"
+        );
+        if (!menuClip) return null;
+        const menuAsset = menuClip.assetId
+          ? project.assets.find((a) => a.id === menuClip.assetId) ?? null
+          : null;
+        const submenuOnLeft =
+          typeof window !== "undefined" &&
+          videoContextMenu.x + 212 + 196 > window.innerWidth;
+
+        const applyOverlayCorner = (corner: "bottom-right" | "bottom-left" | "top-left" | "top-right") => {
+          const pipScale = 35;
+          const base = getMediaBaseSize(menuAsset);
+          const margin = 12;
+          const offsetX = Math.max(0, (stageSize.width - base.width * (pipScale / 100)) / 2 - margin);
+          const offsetY = Math.max(0, (stageSize.height - base.height * (pipScale / 100)) / 2 - margin);
+          updateClipProps(menuClip.id, {
+            videoProps: {
+              scale: pipScale,
+              positionX: corner.endsWith("right") ? Math.round(offsetX) : -Math.round(offsetX),
+              positionY: corner.startsWith("bottom") ? Math.round(offsetY) : -Math.round(offsetY),
+            },
+          });
+          setVideoContextMenu(null);
+          setVideoContextSubmenu(null);
+        };
+
+        return (
+          <div
+            ref={videoContextMenuRef}
+            role="menu"
+            style={{ left: videoContextMenu.x, top: videoContextMenu.y }}
+            onContextMenu={(e) => e.preventDefault()}
+            className="fixed z-50 w-52 rounded-xl border border-border bg-popover p-1.5 text-xs font-medium text-popover-foreground shadow-xl"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onMouseEnter={() => setVideoContextSubmenu(null)}
+              onClick={() => {
+                copyClip(menuClip.id);
+                setVideoContextMenu(null);
+              }}
+              className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 hover:bg-accent hover:text-accent-foreground cursor-pointer"
+            >
+              <span className="flex items-center gap-2.5">
+                <CopyIcon className="size-3.5" />
+                <span>Copy</span>
+              </span>
+              <span className="rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                Ctrl C
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              onMouseEnter={() => setVideoContextSubmenu(null)}
+              onClick={() => {
+                cutClip(menuClip.id);
+                setVideoContextMenu(null);
+              }}
+              className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 hover:bg-accent hover:text-accent-foreground cursor-pointer"
+            >
+              <span className="flex items-center gap-2.5">
+                <ScissorsIcon className="size-3.5" />
+                <span>Cut</span>
+              </span>
+              <span className="rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                Ctrl X
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              disabled={!hasClipboardClip}
+              onMouseEnter={() => setVideoContextSubmenu(null)}
+              onClick={() => {
+                pasteClip(menuClip.startMs + menuClip.durationMs);
+                setVideoContextMenu(null);
+              }}
+              className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 hover:bg-accent hover:text-accent-foreground disabled:opacity-40 cursor-pointer disabled:cursor-default"
+            >
+              <span className="flex items-center gap-2.5">
+                <ClipboardPasteIcon className="size-3.5" />
+                <span>Paste</span>
+              </span>
+              <span className="rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                Ctrl V
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              onMouseEnter={() => setVideoContextSubmenu(null)}
+              onClick={() => {
+                duplicateClip(menuClip.id);
+                setVideoContextMenu(null);
+              }}
+              className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 hover:bg-accent hover:text-accent-foreground cursor-pointer"
+            >
+              <span className="flex items-center gap-2.5">
+                <CopyPlusIcon className="size-3.5" />
+                <span>Duplicate</span>
+              </span>
+              <span className="rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                Ctrl D
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              onMouseEnter={() => setVideoContextSubmenu(null)}
+              onClick={() => {
+                deleteClip(menuClip.id);
+                setVideoContextMenu(null);
+              }}
+              className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-destructive hover:bg-destructive/10 cursor-pointer"
+            >
+              <span className="flex items-center gap-2.5">
+                <Trash2Icon className="size-3.5" />
+                <span>Delete</span>
+              </span>
+              <span className="rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                Backspace
+              </span>
+            </button>
+
+            <div className="my-1 h-px bg-border" />
+
+            <button
+              type="button"
+              role="menuitem"
+              onMouseEnter={() => setVideoContextSubmenu(null)}
+              onClick={() => {
+                setVideoContextMenu(null);
+                void replaceClipMedia(menuClip.id);
+              }}
+              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 hover:bg-accent hover:text-accent-foreground cursor-pointer"
+            >
+              <Repeat2Icon className="size-3.5" />
+              <span>Replace</span>
+            </button>
+
+            <div className="my-1 h-px bg-border" />
+
+            <button
+              type="button"
+              role="menuitem"
+              onMouseEnter={() => setVideoContextSubmenu(null)}
+              onClick={() => {
+                setVideoContextMenu(null);
+                setCropClipId(menuClip.id);
+              }}
+              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 hover:bg-accent hover:text-accent-foreground cursor-pointer"
+            >
+              <CropIcon className="size-3.5" />
+              <span>Crop</span>
+            </button>
+
+            <div
+              className="relative"
+              onMouseEnter={() => setVideoContextSubmenu("flip")}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                aria-haspopup="menu"
+                aria-expanded={videoContextSubmenu === "flip"}
+                onClick={() =>
+                  setVideoContextSubmenu((curr) => (curr === "flip" ? null : "flip"))
+                }
+                className={cn(
+                  "flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 cursor-pointer",
+                  videoContextSubmenu === "flip"
+                    ? "bg-accent text-accent-foreground"
+                    : "hover:bg-accent hover:text-accent-foreground"
+                )}
+              >
+                <span className="flex items-center gap-2.5">
+                  <FlipHorizontal2Icon className="size-3.5" />
+                  <span>Flip</span>
+                </span>
+                <ChevronRightIcon className="size-3.5 text-muted-foreground" />
+              </button>
+
+              {videoContextSubmenu === "flip" && (
+                <div
+                  role="menu"
+                  className={cn(
+                    "absolute top-0 z-50 w-48 rounded-xl border border-border bg-popover p-1.5 text-xs font-medium text-popover-foreground shadow-xl",
+                    submenuOnLeft ? "right-full mr-1.5" : "left-full ml-1.5"
+                  )}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      updateClipProps(menuClip.id, {
+                        videoProps: { flipHorizontal: !menuClip.videoProps?.flipHorizontal },
+                      });
+                      setVideoContextMenu(null);
+                      setVideoContextSubmenu(null);
+                    }}
+                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 hover:bg-accent hover:text-accent-foreground cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2">
+                      <FlipHorizontal2Icon className="size-3.5" />
+                      <span>Flip horizontal</span>
+                    </span>
+                    <span className="rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                      Shift H
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      updateClipProps(menuClip.id, {
+                        videoProps: { flipVertical: !menuClip.videoProps?.flipVertical },
+                      });
+                      setVideoContextMenu(null);
+                      setVideoContextSubmenu(null);
+                    }}
+                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 hover:bg-accent hover:text-accent-foreground cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2">
+                      <FlipVertical2Icon className="size-3.5" />
+                      <span>Flip vertical</span>
+                    </span>
+                    <span className="rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                      Shift V
+                    </span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div
+              className="relative"
+              onMouseEnter={() => setVideoContextSubmenu("overlay")}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                aria-haspopup="menu"
+                aria-expanded={videoContextSubmenu === "overlay"}
+                onClick={() =>
+                  setVideoContextSubmenu((curr) => (curr === "overlay" ? null : "overlay"))
+                }
+                className={cn(
+                  "flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 cursor-pointer",
+                  videoContextSubmenu === "overlay"
+                    ? "bg-accent text-accent-foreground"
+                    : "hover:bg-accent hover:text-accent-foreground"
+                )}
+              >
+                <span className="flex items-center gap-2.5">
+                  <PictureInPicture2Icon className="size-3.5" />
+                  <span>Overlay</span>
+                </span>
+                <ChevronRightIcon className="size-3.5 text-muted-foreground" />
+              </button>
+
+              {videoContextSubmenu === "overlay" && (
+                <div
+                  role="menu"
+                  className={cn(
+                    "absolute top-0 z-50 w-44 rounded-xl border border-border bg-popover p-1.5 text-xs font-medium text-popover-foreground shadow-xl",
+                    submenuOnLeft ? "right-full mr-1.5" : "left-full ml-1.5"
+                  )}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => applyOverlayCorner("bottom-right")}
+                    className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 hover:bg-accent hover:text-accent-foreground cursor-pointer"
+                  >
+                    <PictureInPicture2Icon className="size-3.5" />
+                    <span>Bottom right</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => applyOverlayCorner("bottom-left")}
+                    className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 hover:bg-accent hover:text-accent-foreground cursor-pointer"
+                  >
+                    <PictureInPicture2Icon className="size-3.5 -scale-x-100" />
+                    <span>Bottom left</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => applyOverlayCorner("top-left")}
+                    className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 hover:bg-accent hover:text-accent-foreground cursor-pointer"
+                  >
+                    <PictureInPicture2Icon className="size-3.5 -scale-x-100 -scale-y-100" />
+                    <span>Top left</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => applyOverlayCorner("top-right")}
+                    className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 hover:bg-accent hover:text-accent-foreground cursor-pointer"
+                  >
+                    <PictureInPicture2Icon className="size-3.5 -scale-y-100" />
+                    <span>Top right</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              role="menuitem"
+              onMouseEnter={() => setVideoContextSubmenu(null)}
+              onClick={() => {
+                setVideoContextMenu(null);
+                void addOverlayMedia(menuClip.startMs);
+              }}
+              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 hover:bg-accent hover:text-accent-foreground cursor-pointer"
+            >
+              <ImagePlusIcon className="size-3.5" />
+              <span>Add overlay</span>
+            </button>
+          </div>
+        );
+      })()}
+
+      {cropClipId && (() => {
+        const cropClip = project.clips.find((c) => c.id === cropClipId) ?? null;
+        const cropAsset = cropClip?.assetId
+          ? project.assets.find((a) => a.id === cropClip.assetId) ?? null
+          : null;
+        if (!cropClip) return null;
+        return (
+          <CropDialog
+            open={true}
+            onOpenChange={(open) => {
+              if (!open) setCropClipId(null);
+            }}
+            clip={cropClip}
+            asset={cropAsset}
+          />
+        );
+      })()}
     </section>
   );
 }

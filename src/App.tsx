@@ -21,6 +21,7 @@ function EditorWorkspace() {
     dismissError,
     hasPlayableMedia,
     selectedClipId,
+    selectedClip,
     selectedClipIds,
     togglePlayback,
     undo,
@@ -32,6 +33,7 @@ function EditorWorkspace() {
     pasteClip,
     duplicateClip,
     separateAudioFromClip,
+    updateClipProps,
     deleteClip,
     deleteClips,
   } = useEditor();
@@ -129,6 +131,30 @@ function EditorWorkspace() {
       }
 
       if (
+        e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        selectedClip?.kind === "video" &&
+        selectedClip.videoProps
+      ) {
+        const k = e.key.toLowerCase();
+        if (k === "h") {
+          e.preventDefault();
+          updateClipProps(selectedClip.id, {
+            videoProps: { flipHorizontal: !selectedClip.videoProps.flipHorizontal },
+          });
+          return;
+        }
+        if (k === "v") {
+          e.preventDefault();
+          updateClipProps(selectedClip.id, {
+            videoProps: { flipVertical: !selectedClip.videoProps.flipVertical },
+          });
+          return;
+        }
+      }
+
+      if (
         (e.key === "Delete" || e.key === "Backspace") &&
         (selectedClipIds.length > 0 || selectedClipId)
       ) {
@@ -162,6 +188,7 @@ function EditorWorkspace() {
   }, [
     hasPlayableMedia,
     selectedClipId,
+    selectedClip,
     selectedClipIds,
     togglePlayback,
     undo,
@@ -173,6 +200,7 @@ function EditorWorkspace() {
     pasteClip,
     duplicateClip,
     separateAudioFromClip,
+    updateClipProps,
     deleteClip,
     deleteClips,
   ]);

@@ -4,6 +4,7 @@ import {
   FilmIcon,
   MusicIcon,
   ScrollTextIcon,
+  SlidersHorizontalIcon,
   SparklesIcon,
   TypeIcon,
 } from "lucide-react";
@@ -17,6 +18,7 @@ const TOOLS: { id: ToolTab; label: string; icon: React.ComponentType<{ className
   { id: "captions", label: "Captions", icon: CaptionsIcon },
   { id: "effects", label: "Effects", icon: SparklesIcon },
   { id: "transcript", label: "Transcript", icon: ScrollTextIcon },
+  { id: "filters", label: "Filters", icon: SlidersHorizontalIcon },
 ];
 
 interface ToolRailProps {

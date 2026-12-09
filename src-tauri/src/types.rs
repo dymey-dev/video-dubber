@@ -12,6 +12,10 @@ pub enum AspectRatio {
     Square1x1,
     #[serde(rename = "4:3")]
     Standard4x3,
+    #[serde(rename = "2:1")]
+    Wide2x1,
+    #[serde(rename = "3:4")]
+    Portrait3x4,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, PartialEq, Eq)]
@@ -113,6 +117,8 @@ pub struct VideoClipProps {
     #[serde(default)]
     pub flip_horizontal: bool,
     #[serde(default)]
+    pub flip_vertical: bool,
+    #[serde(default)]
     pub reversed: bool,
     #[serde(default)]
     pub crop_x: f64,
@@ -158,6 +164,7 @@ impl Default for VideoClipProps {
             reduce_noise: false,
             remove_flicker: false,
             flip_horizontal: false,
+            flip_vertical: false,
             reversed: false,
             crop_x: 0.0,
             crop_y: 0.0,
@@ -360,6 +367,16 @@ pub struct EffectClipProps {
     pub mask_rotation: Option<f64>,
     #[serde(default)]
     pub mask_invert: Option<bool>,
+    #[serde(default)]
+    pub brightness: Option<f64>,
+    #[serde(default)]
+    pub contrast: Option<f64>,
+    #[serde(default)]
+    pub saturation: Option<f64>,
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    #[serde(default)]
+    pub intensity: Option<f64>,
 }
 
 fn default_effect_type() -> String {
@@ -384,6 +401,11 @@ impl Default for EffectClipProps {
             mask_position_y: None,
             mask_rotation: None,
             mask_invert: None,
+            brightness: None,
+            contrast: None,
+            saturation: None,
+            temperature: None,
+            intensity: None,
         }
     }
 }

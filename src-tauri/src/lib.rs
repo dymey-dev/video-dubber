@@ -268,6 +268,8 @@ mod tests {
                 format: "mp4".to_string(),
                 quality: "high".to_string(),
                 burn_captions: true,
+                preview_width: None,
+                preview_height: None,
             },
         })
         .unwrap_err();
@@ -493,6 +495,8 @@ mod tests {
                 format: "mp4".to_string(),
                 quality: "draft".to_string(),
                 burn_captions: true,
+                preview_width: None,
+                preview_height: None,
             },
         })
         .expect("overlay export should succeed");

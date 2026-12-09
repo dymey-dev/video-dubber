@@ -16,6 +16,7 @@ import type { AudioClipProps } from "@/bindings/AudioClipProps";
 import type { AudioTrackRole } from "@/bindings/AudioTrackRole";
 import type { CaptionClipProps } from "@/bindings/CaptionClipProps";
 import type { EffectClipProps } from "@/bindings/EffectClipProps";
+import type { FilterPreset } from "@/lib/filterPresets";
 import type { MediaAsset } from "@/bindings/MediaAsset";
 import type { ProjectDocument } from "@/bindings/ProjectDocument";
 import type { TimelineClip } from "@/bindings/TimelineClip";
@@ -33,7 +34,7 @@ import {
 import { createDefaultCaptionProps } from "@/lib/captionPresets";
 import { clamp } from "@/lib/timecode";
 
-export type ToolTab = "media" | "audio" | "text" | "captions" | "effects" | "transcript";
+export type ToolTab = "media" | "audio" | "text" | "captions" | "effects" | "transcript" | "filters";
 
 export interface TimelineSession {
   id: string;
@@ -62,7 +63,15 @@ export type ClipLayerDropTarget =
 
 export type LibraryDragPayload =
   | { kind: "asset"; asset: MediaAsset }
-  | { kind: "effect"; effectType: string; label: string };
+  | { kind: "effect"; effectType: string; label: string }
+  | { kind: "filter"; preset: FilterPreset; label: string };
+
+export type CanvasTool = "move" | "hand" | "none";
+
+export type HoverPreviewEffect =
+  | { kind: "effect"; effectType: string; blur: number }
+  | { kind: "filter"; preset: FilterPreset }
+  | null;
 
 export interface LibraryDragState {
   payload: LibraryDragPayload;
@@ -489,8 +498,17 @@ interface EditorContextValue {
     captionPatch?: Partial<CaptionClipProps>
   ) => void;
   addEffectClip: (effectType?: string, blur?: number, startMs?: number, durationMs?: number) => void;
+  addFilterClip: (preset: FilterPreset, startMs?: number, durationMs?: number) => void;
   libraryDrag: LibraryDragState | null;
   startLibraryDrag: (payload: LibraryDragPayload, startX: number, startY: number) => void;
+  hoverPreviewEffect: HoverPreviewEffect;
+  setHoverPreviewEffect: (preview: HoverPreviewEffect) => void;
+  canvasTool: CanvasTool;
+  setCanvasTool: React.Dispatch<React.SetStateAction<CanvasTool>>;
+  canvasZoom: number;
+  setCanvasZoom: React.Dispatch<React.SetStateAction<number>>;
+  canvasPan: { x: number; y: number };
+  setCanvasPan: React.Dispatch<React.SetStateAction<{ x: number; y: number }>>;
   importCaptionFile: () => Promise<void>;
   importCaptionsFromText: (rawText: string) => Promise<boolean>;
   generateCaptionTts: (
@@ -530,6 +548,7 @@ interface EditorContextValue {
   pasteClip: (targetStartMs?: number) => void;
   duplicateClip: (clipId: string) => void;
   replaceClipMedia: (clipId: string) => Promise<void>;
+  addOverlayMedia: (targetStartMs?: number) => Promise<void>;
   separateAudioFromClip: (clipId: string) => Promise<void>;
   reverseVideoClip: (clipId: string) => Promise<void>;
   reversingClipId: string | null;
@@ -639,6 +658,10 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     height: 391,
   });
   const [isImporting, setIsImporting] = useState<boolean>(false);
+  const [hoverPreviewEffect, setHoverPreviewEffect] = useState<HoverPreviewEffect>(null);
+  const [canvasTool, setCanvasTool] = useState<CanvasTool>("move");
+  const [canvasZoom, setCanvasZoom] = useState<number>(100);
+  const [canvasPan, setCanvasPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [reversingClipId, setReversingClipId] = useState<string | null>(null);
   const [reverseProgress, setReverseProgress] = useState<{
     clipId: string;
@@ -1351,6 +1374,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
                 reduceNoise: false,
                 removeFlicker: false,
                 flipHorizontal: false,
+                flipVertical: false,
                 reversed: false,
                 cropX: 0,
                 cropY: 0,
@@ -1535,6 +1559,79 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
           effectProps: {
             effectType,
             blur: clamp(Math.round(blur), 0, 100),
+          },
+          thumbnails: [],
+          waveformPeaks: [],
+        };
+
+        const nextClips = resolveSameTrackNonOverlap(
+          [...prev.clips, clip],
+          newClipId,
+          nextTracks
+        );
+        return {
+          ...prev,
+          tracks: nextTracks,
+          clips: nextClips,
+        };
+      });
+      setSelectedClipId(newClipId);
+    },
+    [commitProject]
+  );
+
+  const addFilterClip = useCallback(
+    (preset: FilterPreset, startMs?: number, durationMs = 5000) => {
+      const clipStart =
+        startMs !== undefined ? Math.max(0, Math.round(startMs)) : currentTimeRef.current;
+      const newClipId = crypto.randomUUID();
+
+      commitProject((prev) => {
+        let effectTrack = prev.tracks.find((t) => t.kind === "effects");
+        let nextTracks = prev.tracks;
+        if (!effectTrack) {
+          effectTrack = {
+            id: `track-effects-${crypto.randomUUID().slice(0, 8)}`,
+            name: "Effects",
+            kind: "effects",
+            audioRole: null,
+            muted: false,
+            solo: false,
+            volume: 100,
+          };
+          nextTracks = normalizeTrackOrder([...prev.tracks, effectTrack]);
+        }
+
+        const clip: TimelineClip = {
+          id: newClipId,
+          trackId: effectTrack.id,
+          assetId: null,
+          kind: "effects",
+          name: preset.name,
+          startMs: clipStart,
+          durationMs: Math.max(300, Math.round(durationMs)),
+          sourceStartMs: 0,
+          sourceDurationMs: Math.max(300, Math.round(durationMs)),
+          videoProps: null,
+          audioProps: null,
+          captionProps: null,
+          effectProps: {
+            effectType: "filter",
+            blur: clamp(Math.round(preset.blur ?? 0), 0, 100),
+            maskType: null,
+            maskFeather: null,
+            maskSize: null,
+            maskWidth: null,
+            maskHeight: null,
+            maskPositionX: null,
+            maskPositionY: null,
+            maskRotation: null,
+            maskInvert: null,
+            brightness: preset.brightness,
+            contrast: preset.contrast,
+            saturation: preset.saturation,
+            temperature: preset.temperature,
+            intensity: 100,
           },
           thumbnails: [],
           waveformPeaks: [],
@@ -2777,6 +2874,144 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     [commitProject]
   );
 
+  const addOverlayMedia = useCallback(
+    async (targetStartMs?: number) => {
+      try {
+        if (!isTauriRuntime()) {
+          setErrorBanner({
+            code: "validationError",
+            message: "Adding an overlay requires the desktop app runtime.",
+            details: null,
+          });
+          return;
+        }
+
+        const selected = await openDialog({
+          multiple: false,
+          filters: [
+            {
+              name: "Video & Image Files",
+              extensions: ["mp4", "mov", "mkv", "webm", "avi", "m4v", "png", "jpg", "jpeg", "webp", "gif", "bmp"],
+            },
+          ],
+        });
+        if (!selected || typeof selected !== "string") return;
+
+        setIsImporting(true);
+        const res = await commands.importMedia({ paths: [selected] });
+        const asset = res.assets[0];
+        if (!asset) return;
+
+        const initialThumbs = asset.thumbnailDataUrl
+          ? [asset.thumbnailDataUrl]
+          : asset.kind === "image"
+            ? [convertFileSrc(asset.path)]
+            : [];
+
+        const startMs = Math.max(0, Math.round(targetStartMs ?? currentTimeRef.current));
+        const newClipId = crypto.randomUUID();
+
+        commitProject((prev) => {
+          const topVideoIdx = prev.tracks.findIndex((t) => t.kind === "video");
+          const sameKindCount = prev.tracks.filter((t) => t.kind === "video").length;
+          const overlayTrack: TimelineTrack = {
+            id: `track-video-${crypto.randomUUID().slice(0, 8)}`,
+            name: `Video ${sameKindCount + 1}`,
+            kind: "video",
+            audioRole: null,
+            muted: false,
+            solo: false,
+            volume: 100,
+          };
+          const insertIdx = topVideoIdx === -1 ? 0 : topVideoIdx;
+          const nextTracks = [
+            ...prev.tracks.slice(0, insertIdx),
+            overlayTrack,
+            ...prev.tracks.slice(insertIdx),
+          ];
+
+          const newClip: TimelineClip = {
+            id: newClipId,
+            trackId: overlayTrack.id,
+            assetId: asset.id,
+            kind: "video",
+            name: asset.name,
+            startMs,
+            durationMs: asset.durationMs,
+            sourceStartMs: 0,
+            sourceDurationMs: asset.durationMs,
+            videoProps: {
+              positionX: 0,
+              positionY: 0,
+              scale: 50,
+              rotation: 0,
+              opacity: 100,
+              maskType: "none",
+              maskFeather: 0,
+              maskSize: 100,
+              maskPositionX: 0,
+              maskPositionY: 0,
+              maskRotation: 0,
+              maskInvert: false,
+              brightness: 0,
+              contrast: 0,
+              saturation: 0,
+              temperature: 0,
+              blendMode: "normal",
+              stabilize: false,
+              reduceNoise: false,
+              removeFlicker: false,
+              flipHorizontal: false,
+              flipVertical: false,
+              reversed: false,
+              cropX: 0,
+              cropY: 0,
+              cropW: 100,
+              cropH: 100,
+              blur: 0,
+            },
+            audioProps: null,
+            captionProps: null,
+            effectProps: null,
+            thumbnails: initialThumbs,
+            waveformPeaks: asset.waveformPeaks,
+          };
+
+          return {
+            ...prev,
+            tracks: nextTracks,
+            assets: [...prev.assets, asset],
+            clips: [...prev.clips, newClip],
+          };
+        });
+
+        setSelectedClipId(newClipId);
+
+        if (asset.kind === "video") {
+          const frameCount = clamp(Math.ceil(asset.durationMs / 2500), 3, 16);
+          commands
+            .generateTimelineThumbnails({ path: asset.path, count: frameCount, width: 140 })
+            .then((thumbRes) => {
+              if (thumbRes.thumbnails.length === 0) return;
+              setProject((prev) => ({
+                ...prev,
+                clips: prev.clips.map((c) =>
+                  c.id === newClipId ? { ...c, thumbnails: thumbRes.thumbnails } : c
+                ),
+              }));
+            })
+            .catch(() => {});
+        }
+        setErrorBanner(null);
+      } catch (err) {
+        setErrorBanner(normalizeAppError(err));
+      } finally {
+        setIsImporting(false);
+      }
+    },
+    [commitProject]
+  );
+
   const separateAudioFromClip = useCallback(
     async (clipId: string) => {
       try {
@@ -3393,6 +3628,15 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     addAssetToTimeline,
     addCaptionClip,
     addEffectClip,
+    addFilterClip,
+    hoverPreviewEffect,
+    setHoverPreviewEffect,
+    canvasTool,
+    setCanvasTool,
+    canvasZoom,
+    setCanvasZoom,
+    canvasPan,
+    setCanvasPan,
     libraryDrag,
     startLibraryDrag,
     importCaptionFile,
@@ -3422,6 +3666,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     pasteClip,
     duplicateClip,
     replaceClipMedia,
+    addOverlayMedia,
     separateAudioFromClip,
     reverseVideoClip,
     reversingClipId,

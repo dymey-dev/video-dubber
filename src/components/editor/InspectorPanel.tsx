@@ -2788,6 +2788,8 @@ function EffectInspector({
 }) {
   const { updateClipProps } = useEditor();
   const [subView, setSubView] = useState<"basic" | "mask">("basic");
+  const isFilter = ep.effectType === "filter";
+  const intensityVal = Math.round(ep.intensity ?? 100);
   const blurVal = Math.round(ep.blur ?? 50);
   const maskType = ep.maskType ?? "none";
   const maskFeather = ep.maskFeather ?? 0;
@@ -2854,56 +2856,107 @@ function EffectInspector({
       </div>
 
       <div className="flex flex-col gap-3 px-3 py-3">
-        <div className="flex items-center justify-between">
-          <span className="text-xs font-semibold text-foreground">Adjustments</span>
-          <button
-            type="button"
-            aria-label="Reset effect adjustments"
-            onClick={() =>
-              updateClipProps(clipId, {
-                effectProps: { blur: 50 },
-              })
-            }
-            className="text-muted-foreground hover:text-foreground cursor-pointer"
-          >
-            <RotateCcwIcon className="size-3.5" />
-          </button>
-        </div>
+        {isFilter ? (
+          <>
+            <div className="flex items-center justify-between">
+              <Label className="text-xs font-medium text-foreground">Intensity</Label>
+              <button
+                type="button"
+                aria-label="Reset filter intensity"
+                onClick={() =>
+                  updateClipProps(clipId, {
+                    effectProps: { intensity: 100 },
+                  })
+                }
+                className="text-muted-foreground hover:text-foreground cursor-pointer"
+              >
+                <RotateCcwIcon className="size-3.5" />
+              </button>
+            </div>
+            <div className="flex items-center gap-3">
+              <Slider
+                aria-label="Filter intensity"
+                className="flex-1"
+                min={0}
+                max={100}
+                step={1}
+                value={[intensityVal]}
+                onValueChange={([v]) =>
+                  updateClipProps(clipId, { effectProps: { intensity: v } }, false)
+                }
+                onValueCommit={([v]) =>
+                  updateClipProps(clipId, { effectProps: { intensity: v } }, true)
+                }
+              />
+              <Input
+                aria-label="Filter intensity value"
+                type="number"
+                min={0}
+                max={100}
+                value={intensityVal}
+                onChange={(e) => {
+                  const raw = Number(e.target.value);
+                  const clamped = Number.isFinite(raw) ? Math.max(0, Math.min(100, Math.round(raw))) : 0;
+                  updateClipProps(clipId, { effectProps: { intensity: clamped } });
+                }}
+                className="h-8 w-16 bg-muted/70 text-center tabular-timecode text-xs"
+              />
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-foreground">Adjustments</span>
+              <button
+                type="button"
+                aria-label="Reset effect adjustments"
+                onClick={() =>
+                  updateClipProps(clipId, {
+                    effectProps: { blur: 50 },
+                  })
+                }
+                className="text-muted-foreground hover:text-foreground cursor-pointer"
+              >
+                <RotateCcwIcon className="size-3.5" />
+              </button>
+            </div>
 
-        <div className="flex flex-col gap-2">
-          <Label className="text-xs text-muted-foreground capitalize">
-            {ep.effectType || "Intensity"}
-          </Label>
-          <div className="flex items-center gap-3">
-            <Slider
-              aria-label="Effect blur"
-              className="flex-1"
-              min={0}
-              max={100}
-              step={1}
-              value={[blurVal]}
-              onValueChange={([v]) =>
-                updateClipProps(clipId, { effectProps: { blur: v } }, false)
-              }
-              onValueCommit={([v]) =>
-                updateClipProps(clipId, { effectProps: { blur: v } }, true)
-              }
-            />
-            <Input
-              aria-label="Effect blur value"
-              type="number"
-              min={0}
-              max={100}
-              value={blurVal}
-              onChange={(e) => {
-                const raw = Number(e.target.value);
-                const clamped = Number.isFinite(raw) ? Math.max(0, Math.min(100, Math.round(raw))) : 0;
-                updateClipProps(clipId, { effectProps: { blur: clamped } });
-              }}
-              className="h-8 w-16 bg-muted/70 text-center tabular-timecode text-xs"
-            />
-          </div>
-        </div>
+            <div className="flex flex-col gap-2">
+              <Label className="text-xs text-muted-foreground capitalize">
+                {ep.effectType || "Intensity"}
+              </Label>
+              <div className="flex items-center gap-3">
+                <Slider
+                  aria-label="Effect blur"
+                  className="flex-1"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={[blurVal]}
+                  onValueChange={([v]) =>
+                    updateClipProps(clipId, { effectProps: { blur: v } }, false)
+                  }
+                  onValueCommit={([v]) =>
+                    updateClipProps(clipId, { effectProps: { blur: v } }, true)
+                  }
+                />
+                <Input
+                  aria-label="Effect blur value"
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={blurVal}
+                  onChange={(e) => {
+                    const raw = Number(e.target.value);
+                    const clamped = Number.isFinite(raw) ? Math.max(0, Math.min(100, Math.round(raw))) : 0;
+                    updateClipProps(clipId, { effectProps: { blur: clamped } });
+                  }}
+                  className="h-8 w-16 bg-muted/70 text-center tabular-timecode text-xs"
+                />
+              </div>
+            </div>
+          </>
+        )}
       </div>
 
       {/* Mask */}

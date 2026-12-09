@@ -15,7 +15,10 @@ import {
   PauseIcon,
   PlayIcon,
   PlusIcon,
+  RotateCcwIcon,
   ScrollTextIcon,
+  SearchIcon,
+  SlidersHorizontalIcon,
   SparklesIcon,
   Trash2Icon,
   UploadCloudIcon,
@@ -23,8 +26,17 @@ import {
   XIcon,
 } from "lucide-react";
 import type { MediaAsset } from "@/bindings/MediaAsset";
+import filterPreviewSample from "@/assets/filter-preview-sample.png";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import {
+  FILTER_CATEGORIES,
+  FILTER_PRESETS,
+  buildPresetPreviewCss,
+  type FilterCategory,
+  type FilterPreset,
+} from "@/lib/filterPresets";
 import {
   Dialog,
   DialogContent,
@@ -70,12 +82,16 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
     importCaptionsFromText,
     addAudioTrack,
     updateClipProps,
+    updateClipsProps,
     voiceProfiles,
     applyVoiceProfileToAllCaptions,
     addEffectClip,
+    addFilterClip,
     startLibraryDrag,
+    setHoverPreviewEffect,
     selectClip,
     deleteClip,
+    getCurrentTimeMs,
     setCurrentTimeMs,
     setIsPlaying,
     transcriptSegments,
@@ -109,6 +125,13 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
   const [transcriptLang, setTranscriptLang] = useState("auto");
   const [transcriptTrackId, setTranscriptTrackId] = useState("");
   const [transcriptModel, setTranscriptModel] = useState("large-v3");
+  const [filterCategory, setFilterCategory] = useState<FilterCategory>("All");
+  const [filterQuery, setFilterQuery] = useState("");
+
+  useEffect(() => {
+    setHoverPreviewEffect(null);
+    return () => setHoverPreviewEffect(null);
+  }, [activeTool, setHoverPreviewEffect]);
 
   useEffect(() => {
     if (!assetContextMenu) return;
@@ -827,20 +850,29 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
                 <div className="grid grid-cols-2 gap-2">
                   {(
                     [
-                      { id: "blur", label: "Blur", defaultVal: 50, badge: "50%" },
-                      { id: "pixelate", label: "Pixelate", defaultVal: 50, badge: "50%" },
-                      { id: "grayscale", label: "Grayscale", defaultVal: 100, badge: "100%" },
-                      { id: "sepia", label: "Sepia", defaultVal: 80, badge: "80%" },
-                      { id: "invert", label: "Invert", defaultVal: 100, badge: "100%" },
-                      { id: "vignette", label: "Vignette", defaultVal: 60, badge: "60%" },
-                      { id: "sharpen", label: "Sharpen", defaultVal: 50, badge: "50%" },
+                      { id: "blur", label: "Blur", defaultVal: 50, badge: "50%", css: "blur(3px)", vignette: false },
+                      { id: "pixelate", label: "Pixelate", defaultVal: 50, badge: "50%", css: "blur(1.5px) contrast(1.25)", vignette: false },
+                      { id: "grayscale", label: "Grayscale", defaultVal: 100, badge: "100%", css: "grayscale(1)", vignette: false },
+                      { id: "sepia", label: "Sepia", defaultVal: 80, badge: "80%", css: "sepia(0.8)", vignette: false },
+                      { id: "invert", label: "Invert", defaultVal: 100, badge: "100%", css: "invert(1)", vignette: false },
+                      { id: "vignette", label: "Vignette", defaultVal: 60, badge: "60%", css: "none", vignette: true },
+                      { id: "sharpen", label: "Sharpen", defaultVal: 50, badge: "50%", css: "contrast(1.22) saturate(1.12)", vignette: false },
                     ] as const
                   ).map((fx) => (
                     <div
                       key={fx.id}
+                      onMouseEnter={() =>
+                        setHoverPreviewEffect({
+                          kind: "effect",
+                          effectType: fx.id,
+                          blur: fx.defaultVal,
+                        })
+                      }
+                      onMouseLeave={() => setHoverPreviewEffect(null)}
                       onMouseDown={(e) => {
                         if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
                         e.preventDefault();
+                        setHoverPreviewEffect(null);
                         startLibraryDrag(
                           { kind: "effect", effectType: fx.id, label: fx.label },
                           e.clientX,
@@ -850,8 +882,21 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
                       className="group relative flex select-none cursor-grab flex-col overflow-hidden rounded-lg border border-border/80 bg-card transition-colors hover:border-primary/60 active:cursor-grabbing"
                     >
                       <div className="relative flex h-16 items-center justify-center overflow-hidden bg-muted/60">
-                        <div className="absolute inset-0 bg-gradient-to-br from-primary/20 via-muted to-accent/20" />
-                        <SparklesIcon className="relative z-10 size-5 text-primary" />
+                        <img
+                          src={filterPreviewSample}
+                          alt={fx.label}
+                          style={{ filter: fx.css }}
+                          className="size-full object-cover transition-transform group-hover:scale-105"
+                        />
+                        {fx.vignette && (
+                          <div
+                            style={{
+                              background:
+                                "radial-gradient(circle, rgba(0,0,0,0) 32%, rgba(0,0,0,0.72) 100%)",
+                            }}
+                            className="pointer-events-none absolute inset-0"
+                          />
+                        )}
                         <Button
                           type="button"
                           variant="secondary"
@@ -1146,6 +1191,211 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
                     </div>
                   </div>
                 )}
+              </div>
+            );
+          })()}
+
+          {activeTool === "filters" && (() => {
+            const videoClips = project.clips.filter((c) => c.kind === "video");
+            const nowMs = getCurrentTimeMs();
+            const targetClip =
+              (selectedClip?.kind === "video" ? selectedClip : null) ??
+              videoClips.find((c) => nowMs >= c.startMs && nowMs < c.startMs + c.durationMs) ??
+              videoClips[0] ??
+              null;
+            const targetAsset = targetClip?.assetId
+              ? project.assets.find((a) => a.id === targetClip.assetId) ?? null
+              : null;
+            const targetThumb =
+              targetClip?.thumbnails[0] ??
+              targetAsset?.thumbnailDataUrl ??
+              (targetAsset?.kind === "image"
+                ? isTauriRuntime()
+                  ? convertFileSrc(targetAsset.path)
+                  : targetAsset.path
+                : null);
+
+            const q = filterQuery.trim().toLowerCase();
+            const visiblePresets = FILTER_PRESETS.filter((p) => {
+              if (filterCategory !== "All" && p.category !== filterCategory) return false;
+              if (q && !p.name.toLowerCase().includes(q) && !p.category.toLowerCase().includes(q)) {
+                return false;
+              }
+              return true;
+            });
+
+            const resetFilter = () => {
+              if (!targetClip) return;
+              updateClipProps(targetClip.id, {
+                videoProps: {
+                  brightness: 0,
+                  contrast: 0,
+                  saturation: 0,
+                  temperature: 0,
+                  blur: 0,
+                },
+              });
+            };
+
+            const activeVp = targetClip?.videoProps;
+            const isPresetActive = (p: FilterPreset) =>
+              Boolean(
+                activeVp &&
+                  Math.abs((activeVp.brightness ?? 0) - p.brightness) < 0.5 &&
+                  Math.abs((activeVp.contrast ?? 0) - p.contrast) < 0.5 &&
+                  Math.abs((activeVp.saturation ?? 0) - p.saturation) < 0.5 &&
+                  Math.abs((activeVp.temperature ?? 0) - p.temperature) < 0.5 &&
+                  Math.abs((activeVp.blur ?? 0) - (p.blur ?? 0)) < 0.5
+              );
+
+            const matchedPreset = FILTER_PRESETS.find(isPresetActive) ?? null;
+
+            return (
+              <div className="flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <SlidersHorizontalIcon className="size-3.5 shrink-0 text-primary" />
+                    <span className="truncate text-xs font-medium text-foreground">
+                      {targetClip ? targetClip.name : "Filter Presets"}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {matchedPreset && videoClips.length > 1 && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 px-2 text-[10px]"
+                        onClick={() =>
+                          updateClipsProps(
+                            videoClips.map((c) => c.id),
+                            {
+                              videoProps: {
+                                brightness: matchedPreset.brightness,
+                                contrast: matchedPreset.contrast,
+                                saturation: matchedPreset.saturation,
+                                temperature: matchedPreset.temperature,
+                                blur: matchedPreset.blur ?? 0,
+                              },
+                            }
+                          )
+                        }
+                      >
+                        Apply all
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      disabled={!targetClip}
+                      onClick={resetFilter}
+                      className="h-6 gap-1 px-2 text-[10px]"
+                    >
+                      <RotateCcwIcon className="size-3" />
+                      Reset
+                    </Button>
+                  </div>
+                </div>
+
+                {!targetClip && (
+                  <p className="rounded-md border border-dashed border-border bg-muted/40 px-3 py-2 text-[11px] text-muted-foreground">
+                    Add a video or image clip to the timeline to apply filters.
+                  </p>
+                )}
+
+                <div className="relative">
+                  <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    value={filterQuery}
+                    onChange={(e) => setFilterQuery(e.target.value)}
+                    placeholder="Search filters..."
+                    className="h-8 pl-8 text-xs"
+                  />
+                </div>
+
+                <div className="flex flex-wrap gap-1">
+                  {FILTER_CATEGORIES.map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setFilterCategory(cat)}
+                      className={cn(
+                        "rounded-full border px-2 py-0.5 text-[10px] font-medium transition-colors cursor-pointer",
+                        filterCategory === cat
+                          ? "border-primary bg-primary text-primary-foreground"
+                          : "border-border bg-muted/50 text-muted-foreground hover:text-foreground"
+                      )}
+                    >
+                      {cat}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  {visiblePresets.map((preset) => {
+                    const active = isPresetActive(preset);
+                    return (
+                      <div
+                        key={preset.id}
+                        onMouseEnter={() =>
+                          setHoverPreviewEffect({ kind: "filter", preset })
+                        }
+                        onMouseLeave={() => setHoverPreviewEffect(null)}
+                        onMouseDown={(e) => {
+                          if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
+                          e.preventDefault();
+                          setHoverPreviewEffect(null);
+                          startLibraryDrag(
+                            { kind: "filter", preset, label: preset.name },
+                            e.clientX,
+                            e.clientY
+                          );
+                        }}
+                        className={cn(
+                          "group relative flex select-none flex-col overflow-hidden rounded-lg border text-left transition-all cursor-grab active:cursor-grabbing",
+                          active
+                            ? "border-primary ring-2 ring-primary/40 bg-accent/40"
+                            : "border-border/80 bg-card hover:border-primary/60"
+                        )}
+                      >
+                        <div className="relative h-16 w-full overflow-hidden bg-muted">
+                          <img
+                            src={filterPreviewSample}
+                            alt={preset.name}
+                            style={{ filter: buildPresetPreviewCss(preset) }}
+                            className="size-full object-cover transition-transform group-hover:scale-105"
+                          />
+                          <Badge
+                            variant="secondary"
+                            className="absolute left-1 bottom-1 px-1 py-0 text-[9px] opacity-90"
+                          >
+                            {preset.category}
+                          </Badge>
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="icon-sm"
+                            className="absolute right-1 bottom-1 z-10 opacity-0 shadow-sm transition-opacity group-hover:opacity-100"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              addFilterClip(preset);
+                            }}
+                            title={`Add ${preset.name} filter clip to timeline`}
+                          >
+                            <PlusIcon className="size-3.5" />
+                          </Button>
+                        </div>
+                        <div className="flex items-center justify-between px-2 py-1.5">
+                          <span className="truncate text-[11px] font-medium text-foreground">
+                            {preset.name}
+                          </span>
+                          {active && <CheckIcon className="size-3 shrink-0 text-primary" />}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             );
           })()}

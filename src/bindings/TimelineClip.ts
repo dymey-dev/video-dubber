@@ -5,20 +5,4 @@ import type { EffectClipProps } from "./EffectClipProps";
 import type { TrackKind } from "./TrackKind";
 import type { VideoClipProps } from "./VideoClipProps";
 
-export type TimelineClip = {
-  id: string;
-  trackId: string;
-  assetId: string | null;
-  kind: TrackKind;
-  name: string;
-  startMs: number;
-  durationMs: number;
-  sourceStartMs: number;
-  sourceDurationMs: number;
-  videoProps: VideoClipProps | null;
-  audioProps: AudioClipProps | null;
-  captionProps: CaptionClipProps | null;
-  effectProps?: EffectClipProps | null;
-  thumbnails: Array<string>;
-  waveformPeaks: Array<number>;
-};
+export type TimelineClip = { id: string, trackId: string, assetId: string | null, kind: TrackKind, name: string, startMs: number, durationMs: number, sourceStartMs: number, sourceDurationMs: number, videoProps: VideoClipProps | null, audioProps: AudioClipProps | null, captionProps: CaptionClipProps | null, effectProps: EffectClipProps | null, thumbnails: Array<string>, waveformPeaks: Array<number>, };

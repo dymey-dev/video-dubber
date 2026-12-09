@@ -764,7 +764,10 @@ fn export_project_with_progress(
 
             if vp.temperature.abs() > 0.1 {
                 let t = (vp.temperature / 200.0).clamp(-0.5, 0.5);
-                let _ = write!(vchain, ",colorbalance=rs={:.3}:bs={:.3}", t, -t);
+                let rs = (t * 0.45).clamp(-0.5, 0.5);
+                let gs = (t * 0.12).clamp(-0.5, 0.5);
+                let bs = (-t * 0.45).clamp(-0.5, 0.5);
+                let _ = write!(vchain, ",colorbalance=rs={:.3}:gs={:.3}:bs={:.3}", rs, gs, bs);
             }
 
             if vp.blur > 0.1 {

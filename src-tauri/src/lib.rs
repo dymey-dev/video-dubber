@@ -505,4 +505,153 @@ mod tests {
         assert!(std::fs::metadata(&out_path).unwrap().len() > 0);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn exports_video_with_filter_preset_and_effect_clips() {
+        use crate::export::export_project_sync;
+        use crate::media::import_media_sync;
+        use crate::types::{
+            EffectClipProps, ExportRequest, ExportSettings, ImportMediaRequest, TimelineTrack,
+        };
+        use std::process::Command;
+
+        let tmp_dir = std::env::temp_dir().join("cutline_test_filter_export");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let video_path = tmp_dir.join("bg.mp4");
+        let out_path = tmp_dir.join("exported_filtered.mp4");
+        let ffmpeg_bin = crate::media::resolve_binary("ffmpeg");
+
+        assert!(Command::new(&ffmpeg_bin)
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=320x240:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "aac",
+                "-shortest",
+                video_path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+
+        let imported = import_media_sync(ImportMediaRequest {
+            paths: vec![video_path.to_string_lossy().to_string()],
+        })
+        .unwrap();
+
+        let mut proj = create_blank_project(Some("Filter Export".to_string())).unwrap();
+        let effect_track = TimelineTrack {
+            id: "track-effects".to_string(),
+            name: "Effects".to_string(),
+            kind: TrackKind::Effects,
+            audio_role: None,
+            muted: false,
+            solo: false,
+            volume: 100.0,
+        };
+        proj.tracks.insert(1, effect_track);
+        proj.assets = imported.assets.clone();
+        let mut vp = VideoClipProps::default();
+        vp.brightness = 6.0;
+        vp.contrast = 14.0;
+        vp.saturation = 12.0;
+        vp.temperature = 32.0;
+
+        proj.clips = vec![
+            TimelineClip {
+                id: "clip-bg".to_string(),
+                track_id: "track-video".to_string(),
+                asset_id: Some(imported.assets[0].id.clone()),
+                kind: TrackKind::Video,
+                name: "bg.mp4".to_string(),
+                start_ms: 0,
+                duration_ms: 1000,
+                source_start_ms: 0,
+                source_duration_ms: 1000,
+                video_props: Some(vp),
+                audio_props: None,
+                caption_props: None,
+                thumbnails: vec![],
+                waveform_peaks: vec![],
+                effect_props: None,
+            },
+            TimelineClip {
+                id: "clip-filter".to_string(),
+                track_id: "track-effects".to_string(),
+                asset_id: None,
+                kind: TrackKind::Effects,
+                name: "Teal & Orange".to_string(),
+                start_ms: 0,
+                duration_ms: 500,
+                source_start_ms: 0,
+                source_duration_ms: 500,
+                video_props: None,
+                audio_props: None,
+                caption_props: None,
+                thumbnails: vec![],
+                waveform_peaks: vec![],
+                effect_props: Some(EffectClipProps {
+                    effect_type: "filter".to_string(),
+                    blur: 6.0,
+                    brightness: Some(-4.0),
+                    contrast: Some(22.0),
+                    saturation: Some(18.0),
+                    temperature: Some(-18.0),
+                    intensity: Some(80.0),
+                    ..EffectClipProps::default()
+                }),
+            },
+            TimelineClip {
+                id: "clip-effect".to_string(),
+                track_id: "track-effects".to_string(),
+                asset_id: None,
+                kind: TrackKind::Effects,
+                name: "Vignette".to_string(),
+                start_ms: 500,
+                duration_ms: 500,
+                source_start_ms: 0,
+                source_duration_ms: 500,
+                video_props: None,
+                audio_props: None,
+                caption_props: None,
+                thumbnails: vec![],
+                waveform_peaks: vec![],
+                effect_props: Some(EffectClipProps {
+                    effect_type: "vignette".to_string(),
+                    blur: 60.0,
+                    ..EffectClipProps::default()
+                }),
+            },
+        ];
+
+        export_project_sync(ExportRequest {
+            project: proj,
+            output_path: out_path.to_string_lossy().to_string(),
+            settings: ExportSettings {
+                resolution: "720p".to_string(),
+                fps: 24,
+                format: "mp4".to_string(),
+                quality: "draft".to_string(),
+                burn_captions: true,
+                preview_width: None,
+                preview_height: None,
+            },
+        })
+        .expect("filter and effect export should succeed");
+
+        assert!(out_path.is_file());
+        assert!(std::fs::metadata(&out_path).unwrap().len() > 0);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

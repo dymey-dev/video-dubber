@@ -22,6 +22,7 @@ pub fn run() {
             media::generate_timeline_thumbnails,
             media::get_audio_waveform,
             media::reverse_video_clip,
+            media::isolate_vocal,
             captions::import_captions,
             tts::list_tts_voices,
             tts::synthesize_speech,
@@ -94,6 +95,7 @@ mod tests {
             caption_props: None,
             thumbnails: vec![],
             waveform_peaks: vec![],
+            markers: vec![],
             effect_props: None,
         });
 
@@ -125,6 +127,7 @@ mod tests {
             caption_props: None,
             thumbnails: vec![],
             waveform_peaks: vec![],
+            markers: vec![],
             effect_props: None,
         });
         proj.clips.push(TimelineClip {
@@ -147,6 +150,7 @@ mod tests {
             }),
             thumbnails: vec![],
             waveform_peaks: vec![],
+            markers: vec![],
             effect_props: None,
         });
         validate_project(&proj).expect("valid project with all clip types");
@@ -464,6 +468,7 @@ mod tests {
                 caption_props: None,
                 thumbnails: vec![],
                 waveform_peaks: vec![],
+                markers: vec![],
                 effect_props: None,
             },
             // Background video on the LOWER track
@@ -482,6 +487,7 @@ mod tests {
                 caption_props: None,
                 thumbnails: vec![],
                 waveform_peaks: vec![],
+                markers: vec![],
                 effect_props: None,
             },
         ];
@@ -584,6 +590,7 @@ mod tests {
                 caption_props: None,
                 thumbnails: vec![],
                 waveform_peaks: vec![],
+                markers: vec![],
                 effect_props: None,
             },
             TimelineClip {
@@ -601,6 +608,7 @@ mod tests {
                 caption_props: None,
                 thumbnails: vec![],
                 waveform_peaks: vec![],
+                markers: vec![],
                 effect_props: Some(EffectClipProps {
                     effect_type: "filter".to_string(),
                     blur: 6.0,
@@ -627,6 +635,7 @@ mod tests {
                 caption_props: None,
                 thumbnails: vec![],
                 waveform_peaks: vec![],
+                markers: vec![],
                 effect_props: Some(EffectClipProps {
                     effect_type: "vignette".to_string(),
                     blur: 60.0,

@@ -1,8 +1,13 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import {
+  ArrowLeftToLineIcon,
+  ArrowRightToLineIcon,
   AudioLinesIcon,
+  BookmarkIcon,
   CaptionsIcon,
+  ChevronRightIcon,
   ClipboardPasteIcon,
   CopyIcon,
   CopyPlusIcon,
@@ -12,6 +17,7 @@ import {
   LayersIcon,
   Loader2Icon,
   MagnetIcon,
+  MicIcon,
   MoveHorizontalIcon,
   MusicIcon,
   PlusIcon,
@@ -30,6 +36,13 @@ import type { TimelineClip } from "@/bindings/TimelineClip";
 import type { TimelineTrack } from "@/bindings/TimelineTrack";
 import { CropDialog } from "@/components/editor/CropDialog";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import {
   Select,
   SelectContent,
@@ -175,6 +188,10 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
     trimClip,
     fitClipToTimeline,
     splitClipAtPlayhead,
+    deleteClipLeftAtPlayhead,
+    deleteClipRightAtPlayhead,
+    toggleClipMarkerAtPlayhead,
+    removeClipMarker,
     deleteClip,
     deleteClips,
     hasClipboardClip,
@@ -187,6 +204,11 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
     reverseVideoClip,
     reversingClipId,
     reverseProgress,
+    isolateVocalFromClip,
+    restoreOriginalAudioClip,
+    canRestoreOriginalAudio,
+    isolatingClipId,
+    isolateProgress,
     updateClipProps,
     updateTrack,
     voiceProfiles,
@@ -260,6 +282,25 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
       t < selectedClip.startMs + selectedClip.durationMs - 100
     );
   });
+  const [canMarkSelected, setCanMarkSelected] = useState<boolean>(() => {
+    const t = getCurrentTimeMs();
+    return (
+      selectedClip !== null &&
+      (selectedClip.kind === "video" || selectedClip.kind === "audio") &&
+      t >= selectedClip.startMs &&
+      t <= selectedClip.startMs + selectedClip.durationMs
+    );
+  });
+  const [isPlayheadOnMarker, setIsPlayheadOnMarker] = useState<boolean>(() => {
+    const t = getCurrentTimeMs();
+    return (
+      selectedClip !== null &&
+      (selectedClip.kind === "video" || selectedClip.kind === "audio") &&
+      t >= selectedClip.startMs &&
+      t <= selectedClip.startMs + selectedClip.durationMs &&
+      (selectedClip.markers ?? []).some((m) => Math.abs(m - (t - selectedClip.startMs)) <= 50)
+    );
+  });
 
   const timelineDurationMs = Math.max(60_000, totalDurationMs + 15_000);
   const trackWidthPx = Math.ceil((timelineDurationMs / 1000) * zoomPxPerSec);
@@ -280,6 +321,17 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
         ms > selectedClip.startMs + 100 &&
         ms < selectedClip.startMs + selectedClip.durationMs - 100;
       setCanSplitSelected((prev) => (prev === nextCanSplit ? prev : nextCanSplit));
+      const nextCanMark =
+        selectedClip !== null &&
+        (selectedClip.kind === "video" || selectedClip.kind === "audio") &&
+        ms >= selectedClip.startMs &&
+        ms <= selectedClip.startMs + selectedClip.durationMs;
+      setCanMarkSelected((prev) => (prev === nextCanMark ? prev : nextCanMark));
+      const nextOnMarker =
+        nextCanMark &&
+        selectedClip !== null &&
+        (selectedClip.markers ?? []).some((m) => Math.abs(m - (ms - selectedClip.startMs)) <= 50);
+      setIsPlayheadOnMarker((prev) => (prev === nextOnMarker ? prev : nextOnMarker));
     };
 
     syncTimeUi(getCurrentTimeMs());
@@ -302,11 +354,14 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
     return result;
   }, [timelineDurationMs, tickIntervalSec]);
 
-  const getSnapPoints = (excludeClipId?: string): number[] => {
-    const points = [0, getCurrentTimeMs()];
+  const getSnapPoints = (excludeClipId?: string, includePlayhead = true): number[] => {
+    const points = includePlayhead ? [0, getCurrentTimeMs()] : [0];
     for (const c of project.clips) {
       if (c.id === excludeClipId) continue;
       points.push(c.startMs, c.startMs + c.durationMs);
+      for (const m of c.markers ?? []) {
+        points.push(c.startMs + m);
+      }
     }
     return points;
   };
@@ -323,7 +378,20 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
 
   const handleRulerMouseDown = (e: React.MouseEvent) => {
     e.preventDefault();
-    setCurrentTimeMs(clientXToMs(e.clientX));
+    const playheadSnapPoints = getSnapPoints(undefined, false);
+    const applyPlayheadFromClientX = (clientX: number) => {
+      const rawMs = clientXToMs(clientX);
+      if (snapEnabled) {
+        const snapped = snapTimeMs(rawMs, playheadSnapPoints, snapThresholdMs);
+        setCurrentTimeMs(snapped.snappedMs);
+        setSnapGuideMs(snapped.snappedTo);
+      } else {
+        setCurrentTimeMs(rawMs);
+        setSnapGuideMs(null);
+      }
+    };
+
+    applyPlayheadFromClientX(e.clientX);
     let rafId: number | null = null;
     let latestClientX = e.clientX;
 
@@ -332,12 +400,13 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
       if (rafId !== null) return;
       rafId = requestAnimationFrame(() => {
         rafId = null;
-        setCurrentTimeMs(clientXToMs(latestClientX));
+        applyPlayheadFromClientX(latestClientX);
       });
     };
     const onUp = () => {
       if (rafId !== null) cancelAnimationFrame(rafId);
-      setCurrentTimeMs(clientXToMs(latestClientX));
+      applyPlayheadFromClientX(latestClientX);
+      setSnapGuideMs(null);
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
@@ -855,6 +924,18 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
     };
   }, [contextMenu]);
 
+  useLayoutEffect(() => {
+    if (!contextMenu || !contextMenuRef.current) return;
+    const rect = contextMenuRef.current.getBoundingClientRect();
+    const maxX = Math.max(8, window.innerWidth - rect.width - 8);
+    const maxY = Math.max(8, window.innerHeight - rect.height - 8);
+    const nextX = Math.max(8, Math.min(contextMenu.x, maxX));
+    const nextY = Math.max(8, Math.min(contextMenu.y, maxY));
+    if (nextX !== contextMenu.x || nextY !== contextMenu.y) {
+      setContextMenu((prev) => (prev ? { ...prev, x: nextX, y: nextY } : prev));
+    }
+  }, [contextMenu]);
+
   const openClipContextMenu = (e: React.MouseEvent, clip: TimelineClip) => {
     if (
       clip.kind !== "video" &&
@@ -870,11 +951,13 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
     const clipAsset = clip.assetId ? project.assets.find((a) => a.id === clip.assetId) : undefined;
     const menuWidth = 248;
     const menuHeight =
-      clip.kind === "audio" || clip.kind === "effects" || clip.kind === "captions"
-        ? 240
-        : clipAsset?.kind === "image"
-          ? 285
-          : 330;
+      clip.kind === "audio"
+        ? 280
+        : clip.kind === "effects" || clip.kind === "captions"
+          ? 240
+          : clipAsset?.kind === "image"
+            ? 285
+            : 330;
     const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuWidth - 8));
     const y = Math.min(e.clientY, Math.max(8, window.innerHeight - menuHeight - 8));
     setContextMenu({ clipId: clip.id, x, y });
@@ -998,7 +1081,37 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
                 <ScissorsIcon className="size-3.5" />
               </Button>
             </TooltipTrigger>
-            <TooltipContent>Split at playhead</TooltipContent>
+            <TooltipContent>Split at playhead (Ctrl+B)</TooltipContent>
+          </Tooltip>
+
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label="Delete left of playhead"
+                disabled={!canSplitSelected}
+                onClick={() => selectedClip && deleteClipLeftAtPlayhead(selectedClip.id)}
+              >
+                <ArrowLeftToLineIcon className="size-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>Delete left (Q)</TooltipContent>
+          </Tooltip>
+
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label="Delete right of playhead"
+                disabled={!canSplitSelected}
+                onClick={() => selectedClip && deleteClipRightAtPlayhead(selectedClip.id)}
+              >
+                <ArrowRightToLineIcon className="size-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>Delete right (W)</TooltipContent>
           </Tooltip>
 
           <Tooltip>
@@ -1020,6 +1133,30 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
             </TooltipTrigger>
             <TooltipContent>Delete clip</TooltipContent>
           </Tooltip>
+
+          {selectedClip && (selectedClip.kind === "video" || selectedClip.kind === "audio") && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant={isPlayheadOnMarker ? "secondary" : "ghost"}
+                  size="icon-sm"
+                  aria-label={isPlayheadOnMarker ? "Remove marker" : "Add marker"}
+                  disabled={!canMarkSelected}
+                  onClick={() => toggleClipMarkerAtPlayhead(selectedClip.id)}
+                >
+                  <BookmarkIcon
+                    className={cn(
+                      "size-3.5",
+                      isPlayheadOnMarker && "fill-amber-400 text-amber-400"
+                    )}
+                  />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>
+                {isPlayheadOnMarker ? "Remove marker (M)" : "Add marker (M)"}
+              </TooltipContent>
+            </Tooltip>
+          )}
 
           {(isSelectedVideo || isSelectedImage) && selectedClip && (
             <>
@@ -1212,6 +1349,59 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
                   </SelectContent>
                 </Select>
               </div>
+            </>
+          )}
+
+          {selectedClip?.kind === "audio" && (
+            <>
+              <div className="mx-1 h-4 w-px bg-border" />
+
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={Boolean(isolatingClipId)}
+                    className="h-7 gap-1.5 px-2 text-[11px]"
+                  >
+                    {isolatingClipId === selectedClip.id ? (
+                      <Loader2Icon className="size-3.5 animate-spin" />
+                    ) : (
+                      <MicIcon className="size-3.5" />
+                    )}
+                    <span>
+                      {isolatingClipId === selectedClip.id
+                        ? `Isolating ${Math.round(isolateProgress?.percent ?? 0)}%`
+                        : "Isolate vocal"}
+                    </span>
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="start">
+                  <DropdownMenuItem
+                    onClick={() => void isolateVocalFromClip(selectedClip.id, "keep")}
+                  >
+                    <MicIcon />
+                    Keep vocal
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onClick={() => void isolateVocalFromClip(selectedClip.id, "remove")}
+                  >
+                    <MusicIcon />
+                    Remove vocal
+                  </DropdownMenuItem>
+                  {canRestoreOriginalAudio(selectedClip.id) && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem
+                        onClick={() => restoreOriginalAudioClip(selectedClip.id)}
+                      >
+                        <RotateCcwIcon />
+                        Restore original audio
+                      </DropdownMenuItem>
+                    </>
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
             </>
           )}
         </div>
@@ -1632,6 +1822,35 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
                             />
                           )}
 
+                          {/* Clip markers (Video, Image, Audio) */}
+                          {(clip.kind === "video" || clip.kind === "audio") &&
+                            (clip.markers ?? []).map((offsetMs) => {
+                              const markerLeftPx = (offsetMs / 1000) * zoomPxPerSec;
+                              if (markerLeftPx < 0 || markerLeftPx > widthPx) return null;
+                              return (
+                                <button
+                                  key={offsetMs}
+                                  type="button"
+                                  title={`Marker ${formatTimecode(clip.startMs + offsetMs)} (Click to jump, Right-click to remove)`}
+                                  style={{ left: markerLeftPx }}
+                                  onMouseDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setCurrentTimeMs(clip.startMs + offsetMs);
+                                  }}
+                                  onContextMenu={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    removeClipMarker(clip.id, offsetMs);
+                                  }}
+                                  className="group/marker absolute top-0 bottom-0 z-20 -translate-x-1/2 px-1 cursor-pointer"
+                                >
+                                  <span className="block h-full w-px bg-amber-400/80 mx-auto" />
+                                  <span className="absolute top-0.5 left-1/2 -translate-x-1/2 size-2 rotate-45 rounded-[1px] border border-amber-950/70 bg-amber-400 shadow-xs transition-transform group-hover/marker:scale-125" />
+                                </button>
+                              );
+                            })}
+
                           {/* Clip label */}
                           <span
                             className={cn(
@@ -1720,7 +1939,8 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
 
       {/* Custom Clip Context Menu (Video, Image, Audio, Effects, Captions) */}
       {contextMenu &&
-        (() => {
+        createPortal(
+          (() => {
           const ctxClip = project.clips.find((c) => c.id === contextMenu.clipId);
           if (
             !ctxClip ||
@@ -1770,6 +1990,40 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
                   <KeyCap>Ctrl</KeyCap>
                   <KeyCap>B</KeyCap>
                 </span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!canSplitCtx}
+                onClick={() => {
+                  deleteClipLeftAtPlayhead(ctxClip.id);
+                  setContextMenu(null);
+                }}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors hover:bg-muted disabled:opacity-40 cursor-pointer disabled:cursor-default"
+              >
+                <span className="flex items-center gap-2.5">
+                  <ArrowLeftToLineIcon className="size-3.5" />
+                  <span>Delete left</span>
+                </span>
+                <KeyCap>Q</KeyCap>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!canSplitCtx}
+                onClick={() => {
+                  deleteClipRightAtPlayhead(ctxClip.id);
+                  setContextMenu(null);
+                }}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors hover:bg-muted disabled:opacity-40 cursor-pointer disabled:cursor-default"
+              >
+                <span className="flex items-center gap-2.5">
+                  <ArrowRightToLineIcon className="size-3.5" />
+                  <span>Delete right</span>
+                </span>
+                <KeyCap>W</KeyCap>
               </button>
 
               <button
@@ -1886,6 +2140,83 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
                 </>
               )}
 
+              {ctxClip.kind === "audio" && (
+                <>
+                  <div className="my-1 h-px bg-border" />
+
+                  <div className="group/isolate relative">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={Boolean(isolatingClipId)}
+                      className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors hover:bg-muted disabled:opacity-40 cursor-pointer disabled:cursor-default"
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <MicIcon className="size-3.5" />
+                        <span>
+                          {isolatingClipId === ctxClip.id
+                            ? `Isolating ${Math.round(isolateProgress?.percent ?? 0)}%`
+                            : "Isolate vocal"}
+                        </span>
+                      </span>
+                      <ChevronRightIcon className="size-3.5 text-muted-foreground" />
+                    </button>
+                    <div
+                      className={`invisible absolute bottom-0 z-50 w-44 rounded-xl border border-border bg-card p-1.5 text-foreground opacity-0 shadow-xl transition-all group-hover/isolate:visible group-hover/isolate:opacity-100 ${
+                        typeof window !== "undefined" &&
+                        contextMenu.x + 248 + 184 > window.innerWidth - 8
+                          ? "right-full mr-1"
+                          : "left-full ml-1"
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={Boolean(isolatingClipId)}
+                        onClick={() => {
+                          setContextMenu(null);
+                          void isolateVocalFromClip(ctxClip.id, "keep");
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium transition-colors hover:bg-muted cursor-pointer"
+                      >
+                        <MicIcon className="size-3.5" />
+                        <span>Keep vocal</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={Boolean(isolatingClipId)}
+                        onClick={() => {
+                          setContextMenu(null);
+                          void isolateVocalFromClip(ctxClip.id, "remove");
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium transition-colors hover:bg-muted cursor-pointer"
+                      >
+                        <MusicIcon className="size-3.5" />
+                        <span>Remove vocal</span>
+                      </button>
+                      {canRestoreOriginalAudio(ctxClip.id) && (
+                        <>
+                          <div className="my-1 h-px bg-border" />
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setContextMenu(null);
+                              restoreOriginalAudioClip(ctxClip.id);
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium transition-colors hover:bg-muted cursor-pointer"
+                          >
+                            <RotateCcwIcon className="size-3.5" />
+                            <span>Restore original</span>
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
+
               {ctxClip.kind === "video" && ctxAsset?.kind !== "image" && (
                 <>
                   <div className="my-1 h-px bg-border" />
@@ -1914,7 +2245,9 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
               )}
             </div>
           );
-        })()}
+        })(),
+          document.body,
+        )}
       <CropDialog
         open={cropOpen}
         onOpenChange={setCropOpen}

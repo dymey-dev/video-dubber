@@ -54,15 +54,15 @@ const ASPECT_RATIOS: {
 ];
 
 type MaskProps = {
-  maskType?: string;
-  maskFeather?: number;
-  maskSize?: number;
-  maskWidth?: number;
-  maskHeight?: number;
-  maskPositionX?: number;
-  maskPositionY?: number;
-  maskRotation?: number;
-  maskInvert?: boolean;
+  maskType?: string | null;
+  maskFeather?: number | null;
+  maskSize?: number | null;
+  maskWidth?: number | null;
+  maskHeight?: number | null;
+  maskPositionX?: number | null;
+  maskPositionY?: number | null;
+  maskRotation?: number | null;
+  maskInvert?: boolean | null;
 };
 
 function getMaskBoundingBox(
@@ -206,7 +206,7 @@ function buildVideoCropCss(vp: VideoClipProps | null | undefined): string | unde
 }
 
 function buildVideoFilterCss(
-  vp: VideoClipProps | null | undefined,
+  vp: Partial<Pick<VideoClipProps, "brightness" | "contrast" | "saturation" | "temperature" | "blur">> | null | undefined,
   stageShortSide = 720
 ): string | undefined {
   if (!vp) return undefined;
@@ -233,10 +233,15 @@ function buildVideoFilterCss(
 }
 
 function buildEffectOverlayStyle(
-  ep: Pick<
-    EffectClipProps,
-    "effectType" | "blur" | "brightness" | "contrast" | "saturation" | "temperature" | "intensity"
-  >,
+  ep: {
+    effectType: string;
+    blur: number;
+    brightness?: number | null;
+    contrast?: number | null;
+    saturation?: number | null;
+    temperature?: number | null;
+    intensity?: number | null;
+  },
   stageShort: number
 ): React.CSSProperties | null {
   if (ep.effectType !== "filter" && ep.blur <= 0) return null;
@@ -246,11 +251,6 @@ function buildEffectOverlayStyle(
     const factor = clamp(ep.intensity ?? 100, 0, 100) / 100;
     const filterCss = buildVideoFilterCss(
       {
-        positionX: 0,
-        positionY: 0,
-        scale: 100,
-        rotation: 0,
-        opacity: 100,
         brightness: (ep.brightness ?? 0) * factor,
         contrast: (ep.contrast ?? 0) * factor,
         saturation: (ep.saturation ?? 0) * factor,
@@ -313,6 +313,85 @@ function buildEffectOverlayStyle(
     const f = `contrast(${c.toFixed(2)}) saturate(1.06)`;
     overlayStyle.backdropFilter = f;
     overlayStyle.WebkitBackdropFilter = f;
+    return overlayStyle;
+  }
+  if (ep.effectType === "rgb_split") {
+    const k = intensity / 100;
+    const f = `contrast(${(1 + k * 0.08).toFixed(2)}) saturate(${(1 + k * 0.16).toFixed(2)})`;
+    overlayStyle.backdropFilter = f;
+    overlayStyle.WebkitBackdropFilter = f;
+    overlayStyle.background = `linear-gradient(90deg, rgba(255,0,70,${(k * 0.22).toFixed(
+      2
+    )}) 0%, transparent 22%, transparent 78%, rgba(0,235,255,${(k * 0.22).toFixed(2)}) 100%)`;
+    return overlayStyle;
+  }
+  if (ep.effectType === "vhs") {
+    const k = intensity / 100;
+    const f = `contrast(${(1 + k * 0.1).toFixed(2)}) saturate(${(1 - k * 0.12).toFixed(2)})`;
+    overlayStyle.backdropFilter = f;
+    overlayStyle.WebkitBackdropFilter = f;
+    overlayStyle.backgroundImage = `repeating-linear-gradient(to bottom, rgba(255,255,255,${(
+      k * 0.08
+    ).toFixed(2)}) 0px, rgba(255,255,255,${(k * 0.08).toFixed(2)}) 1px, transparent 1px, transparent 3px)`;
+    return overlayStyle;
+  }
+  if (ep.effectType === "film_grain") {
+    const k = intensity / 100;
+    const f = `contrast(${(1 + k * 0.08).toFixed(2)})`;
+    overlayStyle.backdropFilter = f;
+    overlayStyle.WebkitBackdropFilter = f;
+    overlayStyle.backgroundImage = `repeating-radial-gradient(circle at 0 0, rgba(255,255,255,${(
+      k * 0.1
+    ).toFixed(2)}) 0, rgba(0,0,0,${(k * 0.1).toFixed(2)}) 1px, transparent 2px)`;
+    return overlayStyle;
+  }
+  if (ep.effectType === "neon_edge") {
+    const k = intensity / 100;
+    const f = `contrast(${(1.25 + k * 0.35).toFixed(2)}) saturate(${(1.3 + k * 0.6).toFixed(2)}) brightness(0.92)`;
+    overlayStyle.backdropFilter = f;
+    overlayStyle.WebkitBackdropFilter = f;
+    overlayStyle.background = `linear-gradient(135deg, rgba(168,85,247,${(k * 0.22).toFixed(
+      2
+    )}), rgba(34,211,238,${(k * 0.18).toFixed(2)}))`;
+    return overlayStyle;
+  }
+  if (ep.effectType === "sketch") {
+    const k = intensity / 100;
+    const f = `grayscale(1) contrast(${(1.5 + k * 0.8).toFixed(2)}) brightness(${(
+      1.05 +
+      k * 0.16
+    ).toFixed(2)})`;
+    overlayStyle.backdropFilter = f;
+    overlayStyle.WebkitBackdropFilter = f;
+    return overlayStyle;
+  }
+  if (ep.effectType === "dreamy_glow") {
+    const k = intensity / 100;
+    const blurPx = (1 + k * 6) * (stageShort / 720);
+    const f = `blur(${blurPx.toFixed(1)}px) brightness(${(1 + k * 0.12).toFixed(2)}) saturate(1.25)`;
+    overlayStyle.backdropFilter = f;
+    overlayStyle.WebkitBackdropFilter = f;
+    return overlayStyle;
+  }
+  if (ep.effectType === "night_vision") {
+    const k = intensity / 100;
+    const f = `grayscale(1) contrast(${(1.1 + k * 0.2).toFixed(2)}) brightness(${(
+      1 +
+      k * 0.06
+    ).toFixed(2)})`;
+    overlayStyle.backdropFilter = f;
+    overlayStyle.WebkitBackdropFilter = f;
+    overlayStyle.backgroundColor = `rgba(16, 185, 129, ${(k * 0.34).toFixed(2)})`;
+    return overlayStyle;
+  }
+  if (ep.effectType === "cyber_neon") {
+    const k = intensity / 100;
+    const f = `contrast(${(1 + k * 0.18).toFixed(2)}) saturate(${(1 + k * 0.45).toFixed(2)}) hue-rotate(${Math.round(
+      k * -14
+    )}deg)`;
+    overlayStyle.backdropFilter = f;
+    overlayStyle.WebkitBackdropFilter = f;
+    overlayStyle.backgroundColor = `rgba(56, 189, 248, ${(k * 0.12).toFixed(2)})`;
     return overlayStyle;
   }
   return null;

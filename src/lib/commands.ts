@@ -144,6 +144,22 @@ export const commands = {
     });
   },
 
+  async isolateVocal(
+    clipId: string,
+    path: string,
+    mode: "keep" | "remove",
+    sourceStartMs: number,
+    durationMs: number
+  ): Promise<MediaAsset> {
+    return invokeTyped<MediaAsset>("isolate_vocal", {
+      clipId,
+      path,
+      mode,
+      sourceStartMs,
+      durationMs,
+    });
+  },
+
   async importCaptions(request: ImportCaptionsRequest): Promise<ImportCaptionsResponse> {
     return invokeTyped<ImportCaptionsResponse>("import_captions", { request });
   },

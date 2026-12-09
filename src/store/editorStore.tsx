@@ -539,6 +539,10 @@ interface EditorContextValue {
   trimClip: (clipId: string, edge: "left" | "right", newBoundaryMs: number) => void;
   fitClipToTimeline: (clipId: string) => void;
   splitClipAtPlayhead: (clipId: string) => void;
+  deleteClipLeftAtPlayhead: (clipId: string) => void;
+  deleteClipRightAtPlayhead: (clipId: string) => void;
+  toggleClipMarkerAtPlayhead: (clipId: string) => void;
+  removeClipMarker: (clipId: string, offsetMs: number) => void;
   deleteClip: (clipId: string) => void;
   deleteClips: (clipIds: string[]) => void;
   deleteAssets: (assetIds: string[]) => void;
@@ -553,6 +557,11 @@ interface EditorContextValue {
   reverseVideoClip: (clipId: string) => Promise<void>;
   reversingClipId: string | null;
   reverseProgress: { clipId: string; percent: number } | null;
+  isolateVocalFromClip: (clipId: string, mode: "keep" | "remove") => Promise<void>;
+  restoreOriginalAudioClip: (clipId: string) => void;
+  canRestoreOriginalAudio: (clipId: string) => boolean;
+  isolatingClipId: string | null;
+  isolateProgress: { clipId: string; percent: number } | null;
   updateClipProps: (
     clipId: string,
     patch: {
@@ -667,6 +676,43 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     clipId: string;
     percent: number;
   } | null>(null);
+  const [isolatingClipId, setIsolatingClipId] = useState<string | null>(null);
+  const [isolateProgress, setIsolateProgress] = useState<{
+    clipId: string;
+    percent: number;
+  } | null>(null);
+  const isolatedStemCacheRef = useRef<
+    Map<
+      string,
+      {
+        original: {
+          assetId: string;
+          sourceStartMs: number;
+          sourceDurationMs: number;
+          durationMs: number;
+          waveformPeaks: number[];
+          name: string;
+        };
+        isRestored: boolean;
+        keep?: {
+          assetId: string;
+          sourceStartMs: number;
+          sourceDurationMs: number;
+          durationMs: number;
+          waveformPeaks: number[];
+          name: string;
+        };
+        remove?: {
+          assetId: string;
+          sourceStartMs: number;
+          sourceDurationMs: number;
+          durationMs: number;
+          waveformPeaks: number[];
+          name: string;
+        };
+      }
+    >
+  >(new Map());
   const reversedPairCacheRef = useRef<
     Map<
       string,
@@ -1385,12 +1431,20 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
             : null,
         audioProps:
           targetKind === "audio"
-            ? { volume: 100, fadeInMs: 0, fadeOutMs: 0, speed: 1, preservePitch: false }
+            ? {
+                volume: 100,
+                fadeInMs: 0,
+                fadeOutMs: 0,
+                speed: 1,
+                preservePitch: false,
+                voiceChanger: null,
+              }
             : null,
         captionProps: null,
         effectProps: null,
         thumbnails: initialThumbnails,
         waveformPeaks: asset.waveformPeaks,
+        markers: [],
       };
 
       commitProject((prev) => {
@@ -1499,6 +1553,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
           effectProps: null,
           thumbnails: [],
           waveformPeaks: [],
+          markers: [],
         };
 
         return {
@@ -1559,9 +1614,24 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
           effectProps: {
             effectType,
             blur: clamp(Math.round(blur), 0, 100),
+            maskType: null,
+            maskFeather: null,
+            maskSize: null,
+            maskWidth: null,
+            maskHeight: null,
+            maskPositionX: null,
+            maskPositionY: null,
+            maskRotation: null,
+            maskInvert: null,
+            brightness: null,
+            contrast: null,
+            saturation: null,
+            temperature: null,
+            intensity: null,
           },
           thumbnails: [],
           waveformPeaks: [],
+          markers: [],
         };
 
         const nextClips = resolveSameTrackNonOverlap(
@@ -1635,6 +1705,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
           },
           thumbnails: [],
           waveformPeaks: [],
+          markers: [],
         };
 
         const nextClips = resolveSameTrackNonOverlap(
@@ -1722,6 +1793,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
           effectProps: null,
           thumbnails: [],
           waveformPeaks: [],
+          markers: [],
         };
       });
 
@@ -1871,6 +1943,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
           effectProps: null,
           thumbnails: [],
           waveformPeaks: [],
+          markers: [],
         };
       });
 
@@ -2010,6 +2083,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
             effectProps: null,
             thumbnails: [],
             waveformPeaks: [],
+            markers: [],
           };
         });
 
@@ -2134,10 +2208,19 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
               sourceStartMs: 0,
               sourceDurationMs: res.asset.durationMs,
               videoProps: null,
-              audioProps: { volume: 100, fadeInMs: 0, fadeOutMs: 0, speed: 1, preservePitch: false },
+              audioProps: {
+                volume: 100,
+                fadeInMs: 0,
+                fadeOutMs: 0,
+                speed: 1,
+                preservePitch: false,
+                voiceChanger: null,
+              },
               captionProps: null,
+              effectProps: null,
               thumbnails: [],
               waveformPeaks: res.asset.waveformPeaks,
+              markers: [],
             };
 
             // Remove previous voiceover clip at this regenerated caption slot to prevent overlap
@@ -2402,11 +2485,15 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
             );
             const clampedStart = clamp(rounded, minStart, maxStart);
             const delta = clampedStart - c.startMs;
+            const nextDuration = clipEnd - clampedStart;
             return {
               ...c,
               startMs: clampedStart,
-              durationMs: clipEnd - clampedStart,
+              durationMs: nextDuration,
               sourceStartMs: Math.max(0, c.sourceStartMs + delta),
+              markers: (c.markers ?? [])
+                .map((m) => m - delta)
+                .filter((m) => m >= 0 && m <= nextDuration),
             };
           } else {
             const minEnd = c.startMs + minDuration;
@@ -2428,9 +2515,11 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
                 : c.startMs + (c.sourceDurationMs - c.sourceStartMs)
             );
             const clampedEnd = clamp(rounded, minEnd, maxEnd);
+            const nextDuration = clampedEnd - c.startMs;
             return {
               ...c,
-              durationMs: clampedEnd - c.startMs,
+              durationMs: nextDuration,
+              markers: (c.markers ?? []).filter((m) => m >= 0 && m <= nextDuration),
             };
           }
         }),
@@ -2509,6 +2598,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
       const firstHalf: TimelineClip = {
         ...target,
         durationMs: firstDuration,
+        markers: (target.markers ?? []).filter((m) => m >= 0 && m < firstDuration),
       };
       const secondHalf: TimelineClip = {
         ...target,
@@ -2516,6 +2606,9 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
         startMs: playhead,
         durationMs: secondDuration,
         sourceStartMs: target.sourceStartMs + firstDuration,
+        markers: (target.markers ?? [])
+          .filter((m) => m >= firstDuration && m <= target.durationMs)
+          .map((m) => m - firstDuration),
       };
 
       commitProject((prev) => ({
@@ -2523,6 +2616,104 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
         clips: prev.clips.flatMap((c) => (c.id === clipId ? [firstHalf, secondHalf] : [c])),
       }));
       setSelectedClipId(secondId);
+    },
+    [commitProject]
+  );
+
+  const trimClipSideAtPlayhead = useCallback(
+    (clipId: string, side: "left" | "right") => {
+      const playhead = currentTimeRef.current;
+      const target = projectRef.current.clips.find((c) => c.id === clipId);
+      if (!target) return;
+      if (playhead <= target.startMs + 100 || playhead >= target.startMs + target.durationMs - 100) {
+        return;
+      }
+
+      const cutDelta = playhead - target.startMs;
+      const updatedClip: TimelineClip =
+        side === "left"
+          ? {
+              ...target,
+              startMs: playhead,
+              durationMs: target.durationMs - cutDelta,
+              sourceStartMs: target.sourceStartMs + cutDelta,
+              markers: (target.markers ?? [])
+                .filter((m) => m >= cutDelta && m <= target.durationMs)
+                .map((m) => m - cutDelta),
+            }
+          : {
+              ...target,
+              durationMs: cutDelta,
+              markers: (target.markers ?? []).filter((m) => m >= 0 && m <= cutDelta),
+            };
+
+      let nextPlayhead = playhead;
+      commitProject((prev) => {
+        const replaced = prev.clips.map((c) => (c.id === clipId ? updatedClip : c));
+        const nextClips = compactMagneticVideoTrack(replaced, prev.tracks);
+        if (side === "left") {
+          const compacted = nextClips.find((c) => c.id === clipId);
+          if (compacted && compacted.startMs !== playhead) {
+            nextPlayhead = compacted.startMs;
+          }
+        }
+        return { ...prev, clips: nextClips };
+      });
+      if (nextPlayhead !== playhead) {
+        setCurrentTimeMs(nextPlayhead);
+      }
+    },
+    [commitProject, setCurrentTimeMs]
+  );
+
+  const deleteClipLeftAtPlayhead = useCallback(
+    (clipId: string) => trimClipSideAtPlayhead(clipId, "left"),
+    [trimClipSideAtPlayhead]
+  );
+
+  const deleteClipRightAtPlayhead = useCallback(
+    (clipId: string) => trimClipSideAtPlayhead(clipId, "right"),
+    [trimClipSideAtPlayhead]
+  );
+
+  const toggleClipMarkerAtPlayhead = useCallback(
+    (clipId: string) => {
+      const target = projectRef.current.clips.find((c) => c.id === clipId);
+      if (!target || (target.kind !== "video" && target.kind !== "audio")) return;
+      const playhead = currentTimeRef.current;
+      if (playhead < target.startMs || playhead > target.startMs + target.durationMs) {
+        return;
+      }
+      const offsetMs = Math.round(playhead - target.startMs);
+      commitProject((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) => {
+          if (c.id !== clipId) return c;
+          const existing = c.markers ?? [];
+          const nearIdx = existing.findIndex((m) => Math.abs(m - offsetMs) <= 50);
+          const nextMarkers =
+            nearIdx >= 0
+              ? existing.filter((_, i) => i !== nearIdx)
+              : [...existing, offsetMs].sort((a, b) => a - b);
+          return { ...c, markers: nextMarkers };
+        }),
+      }));
+    },
+    [commitProject]
+  );
+
+  const removeClipMarker = useCallback(
+    (clipId: string, offsetMs: number) => {
+      commitProject((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) => {
+          if (c.id !== clipId) return c;
+          return {
+            ...c,
+            markers: (c.markers ?? []).filter((m) => m !== offsetMs),
+          };
+        }),
+      }));
     },
     [commitProject]
   );
@@ -2975,6 +3166,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
             effectProps: null,
             thumbnails: initialThumbs,
             waveformPeaks: asset.waveformPeaks,
+            markers: [],
           };
 
           return {
@@ -3075,10 +3267,19 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
             sourceStartMs: target.sourceStartMs,
             sourceDurationMs: target.sourceDurationMs,
             videoProps: null,
-            audioProps: { volume: 100, fadeInMs: 0, fadeOutMs: 0, speed: 1, preservePitch: false },
+            audioProps: {
+              volume: 100,
+              fadeInMs: 0,
+              fadeOutMs: 0,
+              speed: 1,
+              preservePitch: false,
+              voiceChanger: null,
+            },
             captionProps: null,
+            effectProps: null,
             thumbnails: [],
             waveformPeaks,
+            markers: [],
           };
 
           return {
@@ -3264,6 +3465,168 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
       }
     },
     [commitProject]
+  );
+
+  const canRestoreOriginalAudio = useCallback((clipId: string) => {
+    const entry = isolatedStemCacheRef.current.get(clipId);
+    return Boolean(entry && !entry.isRestored);
+  }, []);
+
+  const restoreOriginalAudioClip = useCallback(
+    (clipId: string) => {
+      const entry = isolatedStemCacheRef.current.get(clipId);
+      if (!entry || entry.isRestored) return;
+      const orig = entry.original;
+      commitProject((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) =>
+          c.id === clipId
+            ? {
+                ...c,
+                assetId: orig.assetId,
+                sourceStartMs: orig.sourceStartMs,
+                sourceDurationMs: orig.sourceDurationMs,
+                durationMs: orig.durationMs,
+                waveformPeaks: orig.waveformPeaks,
+                name: orig.name,
+              }
+            : c
+        ),
+      }));
+      entry.isRestored = true;
+    },
+    [commitProject]
+  );
+
+  const isolateVocalFromClip = useCallback(
+    async (clipId: string, mode: "keep" | "remove") => {
+      if (!isTauriRuntime()) {
+        setErrorBanner({
+          code: "validationError",
+          message: "Isolating vocals with htdemucs requires the desktop app runtime.",
+          details: null,
+        });
+        return;
+      }
+      if (isolatingClipId) return;
+
+      let unlisten: (() => void) | undefined;
+      try {
+        const target = projectRef.current.clips.find((c) => c.id === clipId);
+        if (!target || target.kind !== "audio" || !target.assetId) return;
+
+        let cacheEntry = isolatedStemCacheRef.current.get(clipId);
+        if (
+          cacheEntry?.isRestored &&
+          (target.assetId !== cacheEntry.original.assetId ||
+            target.sourceStartMs !== cacheEntry.original.sourceStartMs ||
+            target.durationMs !== cacheEntry.original.durationMs)
+        ) {
+          cacheEntry = undefined;
+          isolatedStemCacheRef.current.delete(clipId);
+        }
+
+        const cachedStem = cacheEntry?.[mode];
+        if (
+          cacheEntry &&
+          cachedStem &&
+          projectRef.current.assets.some((a) => a.id === cachedStem.assetId)
+        ) {
+          commitProject((prev) => ({
+            ...prev,
+            clips: prev.clips.map((c) =>
+              c.id === clipId
+                ? {
+                    ...c,
+                    assetId: cachedStem.assetId,
+                    sourceStartMs: cachedStem.sourceStartMs,
+                    sourceDurationMs: cachedStem.sourceDurationMs,
+                    durationMs: cachedStem.durationMs,
+                    waveformPeaks: cachedStem.waveformPeaks,
+                    name: cachedStem.name,
+                  }
+                : c
+            ),
+          }));
+          cacheEntry.isRestored = false;
+          setErrorBanner(null);
+          return;
+        }
+
+        const originalSnapshot = cacheEntry?.original ?? {
+          assetId: target.assetId,
+          sourceStartMs: target.sourceStartMs,
+          sourceDurationMs: target.sourceDurationMs,
+          durationMs: target.durationMs,
+          waveformPeaks: target.waveformPeaks,
+          name: target.name,
+        };
+        const asset = projectRef.current.assets.find((a) => a.id === originalSnapshot.assetId);
+        if (!asset) return;
+
+        setIsolatingClipId(clipId);
+        setIsolateProgress({ clipId, percent: 0 });
+        unlisten = await listen<{ clipId: string; percent: number }>(
+          "isolate-vocal-progress",
+          (e) => {
+            if (e.payload.clipId === clipId) {
+              setIsolateProgress({ clipId, percent: e.payload.percent });
+            }
+          }
+        );
+
+        const stemAsset = await commands.isolateVocal(
+          clipId,
+          asset.path,
+          mode,
+          originalSnapshot.sourceStartMs,
+          originalSnapshot.durationMs
+        );
+
+        const stemSnapshot = {
+          assetId: stemAsset.id,
+          sourceStartMs: 0,
+          sourceDurationMs: stemAsset.durationMs,
+          durationMs: Math.min(originalSnapshot.durationMs, stemAsset.durationMs),
+          waveformPeaks: stemAsset.waveformPeaks,
+          name: stemAsset.name,
+        };
+
+        const nextEntry = cacheEntry ?? {
+          original: originalSnapshot,
+          isRestored: false,
+        };
+        nextEntry[mode] = stemSnapshot;
+        nextEntry.isRestored = false;
+        isolatedStemCacheRef.current.set(clipId, nextEntry);
+
+        commitProject((prev) => ({
+          ...prev,
+          assets: [...prev.assets, stemAsset],
+          clips: prev.clips.map((c) =>
+            c.id === clipId
+              ? {
+                  ...c,
+                  assetId: stemSnapshot.assetId,
+                  sourceStartMs: stemSnapshot.sourceStartMs,
+                  sourceDurationMs: stemSnapshot.sourceDurationMs,
+                  durationMs: stemSnapshot.durationMs,
+                  waveformPeaks: stemSnapshot.waveformPeaks,
+                  name: stemSnapshot.name,
+                }
+              : c
+          ),
+        }));
+        setErrorBanner(null);
+      } catch (err) {
+        setErrorBanner(normalizeAppError(err));
+      } finally {
+        unlisten?.();
+        setIsolatingClipId(null);
+        setIsolateProgress(null);
+      }
+    },
+    [commitProject, isolatingClipId]
   );
 
   const updateClipsProps = useCallback(
@@ -3657,6 +4020,10 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     trimClip,
     fitClipToTimeline,
     splitClipAtPlayhead,
+    deleteClipLeftAtPlayhead,
+    deleteClipRightAtPlayhead,
+    toggleClipMarkerAtPlayhead,
+    removeClipMarker,
     deleteClip,
     deleteClips,
     deleteAssets,
@@ -3671,6 +4038,11 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     reverseVideoClip,
     reversingClipId,
     reverseProgress,
+    isolateVocalFromClip,
+    restoreOriginalAudioClip,
+    canRestoreOriginalAudio,
+    isolatingClipId,
+    isolateProgress,
     updateClipProps,
     updateClipsProps,
     updateTrack,

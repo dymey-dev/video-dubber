@@ -9,9 +9,9 @@ import {
   MousePointer2Icon,
   Redo2Icon,
   SaveIcon,
-  ScissorsIcon,
   Undo2Icon,
 } from "lucide-react";
+import appIcon from "../../../src-tauri/icons/64x64.png";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -89,9 +89,12 @@ export function TopBar() {
       {/* Left: Brand + Project Menu + Editable Project Name */}
       <div className="flex items-center gap-2 min-w-0">
         <div className="flex items-center gap-1.5 pr-1">
-          <div className="flex size-6 items-center justify-center rounded-md bg-primary text-primary-foreground">
-            <ScissorsIcon className="size-3.5" />
-          </div>
+          <img
+            src={appIcon}
+            alt="Cutline"
+            className="size-6 rounded-md object-contain"
+            draggable={false}
+          />
           <span className="text-xs font-semibold tracking-tight text-foreground hidden sm:inline">
             Cutline
           </span>

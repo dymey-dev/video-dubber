@@ -16,7 +16,9 @@ import {
   HeadphonesIcon,
   ItalicIcon,
   Loader2Icon,
+  MicIcon,
   MoreHorizontalIcon,
+  MusicIcon,
   PanelRightCloseIcon,
   PencilIcon,
   PlusIcon,
@@ -2981,8 +2983,19 @@ function EffectInspector({
 }
 
 export function InspectorPanel({ width, collapsed, onToggleCollapse }: InspectorPanelProps) {
-  const { project, selectedClip, selectedClipIds, selectClip, updateClipProps, updateClipsProps } =
-    useEditor();
+  const {
+    project,
+    selectedClip,
+    selectedClipIds,
+    selectClip,
+    updateClipProps,
+    updateClipsProps,
+    isolateVocalFromClip,
+    restoreOriginalAudioClip,
+    canRestoreOriginalAudio,
+    isolatingClipId,
+    isolateProgress,
+  } = useEditor();
 
   if (collapsed) {
     return null;
@@ -3137,6 +3150,69 @@ export function InspectorPanel({ width, collapsed, onToggleCollapse }: Inspector
                         }
                       />
                     </div>
+                  </InspectorSection>
+
+                  <InspectorSection title="Isolate vocal (htdemucs)">
+                    <div className="grid grid-cols-2 gap-2">
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        disabled={Boolean(isolatingClipId)}
+                        onClick={() => void isolateVocalFromClip(selectedClip.id, "keep")}
+                        className="h-8 gap-1.5 text-xs"
+                      >
+                        <MicIcon className="size-3.5" />
+                        Keep vocal
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        disabled={Boolean(isolatingClipId)}
+                        onClick={() => void isolateVocalFromClip(selectedClip.id, "remove")}
+                        className="h-8 gap-1.5 text-xs"
+                      >
+                        <MusicIcon className="size-3.5" />
+                        Remove vocal
+                      </Button>
+                    </div>
+
+                    {isolatingClipId === selectedClip.id && isolateProgress && (
+                      <div className="flex flex-col gap-1">
+                        <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                          <span className="flex items-center gap-1.5">
+                            <Loader2Icon className="size-3 animate-spin" />
+                            Running htdemucs...
+                          </span>
+                          <span className="tabular-timecode">
+                            {Math.round(isolateProgress.percent)}%
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                          <div
+                            className="h-full bg-primary transition-all duration-200"
+                            style={{
+                              width: `${Math.min(100, Math.max(0, isolateProgress.percent))}%`,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {canRestoreOriginalAudio(selectedClip.id) && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={Boolean(isolatingClipId)}
+                        onClick={() => restoreOriginalAudioClip(selectedClip.id)}
+                        className="h-8 w-full gap-1.5 text-xs"
+                      >
+                        <RotateCcwIcon className="size-3.5" />
+                        Restore original audio
+                      </Button>
+                    )}
                   </InspectorSection>
                 </TabsContent>
 

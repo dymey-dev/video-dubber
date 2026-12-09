@@ -434,6 +434,9 @@ pub struct TimelineClip {
     pub effect_props: Option<EffectClipProps>,
     pub thumbnails: Vec<String>,
     pub waveform_peaks: Vec<f32>,
+    #[serde(default)]
+    #[ts(type = "Array<number>")]
+    pub markers: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

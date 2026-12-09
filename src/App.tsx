@@ -28,6 +28,9 @@ function EditorWorkspace() {
     redo,
     selectAllClips,
     splitClipAtPlayhead,
+    deleteClipLeftAtPlayhead,
+    deleteClipRightAtPlayhead,
+    toggleClipMarkerAtPlayhead,
     copyClip,
     cutClip,
     pasteClip,
@@ -93,6 +96,29 @@ function EditorWorkspace() {
         e.preventDefault();
         splitClipAtPlayhead(selectedClipId);
         return;
+      }
+
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && selectedClipId) {
+        const k = e.key.toLowerCase();
+        if (k === "q") {
+          e.preventDefault();
+          deleteClipLeftAtPlayhead(selectedClipId);
+          return;
+        }
+        if (k === "w") {
+          e.preventDefault();
+          deleteClipRightAtPlayhead(selectedClipId);
+          return;
+        }
+        if (
+          k === "m" &&
+          selectedClip &&
+          (selectedClip.kind === "video" || selectedClip.kind === "audio")
+        ) {
+          e.preventDefault();
+          toggleClipMarkerAtPlayhead(selectedClip.id);
+          return;
+        }
       }
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && selectedClipId) {
@@ -195,6 +221,9 @@ function EditorWorkspace() {
     redo,
     selectAllClips,
     splitClipAtPlayhead,
+    deleteClipLeftAtPlayhead,
+    deleteClipRightAtPlayhead,
+    toggleClipMarkerAtPlayhead,
     copyClip,
     cutClip,
     pasteClip,

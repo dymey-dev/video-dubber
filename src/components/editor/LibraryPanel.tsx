@@ -19,7 +19,6 @@ import {
   ScrollTextIcon,
   SearchIcon,
   SlidersHorizontalIcon,
-  SparklesIcon,
   Trash2Icon,
   UploadCloudIcon,
   UploadIcon,
@@ -276,9 +275,11 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
             <span className="text-[10px] font-medium uppercase">Audio</span>
           </div>
         )}
-        <span className="tabular-timecode absolute left-1.5 bottom-1.5 rounded bg-foreground/80 px-1.5 py-0.5 text-[10px] font-medium text-primary-foreground">
-          {formatTimecode(asset.durationMs)}
-        </span>
+        {asset.kind !== "image" && (
+          <span className="tabular-timecode absolute left-1.5 bottom-1.5 rounded bg-foreground/80 px-1.5 py-0.5 text-[10px] font-medium text-primary-foreground">
+            {formatTimecode(asset.durationMs)}
+          </span>
+        )}
         <button
           type="button"
           aria-label={`Preview ${asset.name}`}
@@ -409,7 +410,7 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
       </div>
 
       <ScrollArea className="flex-1">
-        <div className="flex flex-col gap-3 p-3">
+        <div className="flex w-full min-w-0 flex-col gap-3 p-3">
           {activeTool === "media" && (
             <>
               <Button
@@ -850,13 +851,21 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
                 <div className="grid grid-cols-2 gap-2">
                   {(
                     [
-                      { id: "blur", label: "Blur", defaultVal: 50, badge: "50%", css: "blur(3px)", vignette: false },
-                      { id: "pixelate", label: "Pixelate", defaultVal: 50, badge: "50%", css: "blur(1.5px) contrast(1.25)", vignette: false },
-                      { id: "grayscale", label: "Grayscale", defaultVal: 100, badge: "100%", css: "grayscale(1)", vignette: false },
-                      { id: "sepia", label: "Sepia", defaultVal: 80, badge: "80%", css: "sepia(0.8)", vignette: false },
-                      { id: "invert", label: "Invert", defaultVal: 100, badge: "100%", css: "invert(1)", vignette: false },
-                      { id: "vignette", label: "Vignette", defaultVal: 60, badge: "60%", css: "none", vignette: true },
-                      { id: "sharpen", label: "Sharpen", defaultVal: 50, badge: "50%", css: "contrast(1.22) saturate(1.12)", vignette: false },
+                      { id: "blur", label: "Blur", defaultVal: 50, badge: "50%", css: "blur(3px)", vignette: false, tint: "" },
+                      { id: "pixelate", label: "Pixelate", defaultVal: 50, badge: "50%", css: "blur(1.5px) contrast(1.25)", vignette: false, tint: "" },
+                      { id: "grayscale", label: "Grayscale", defaultVal: 100, badge: "100%", css: "grayscale(1)", vignette: false, tint: "" },
+                      { id: "sepia", label: "Sepia", defaultVal: 80, badge: "80%", css: "sepia(0.8)", vignette: false, tint: "" },
+                      { id: "invert", label: "Invert", defaultVal: 100, badge: "100%", css: "invert(1)", vignette: false, tint: "" },
+                      { id: "vignette", label: "Vignette", defaultVal: 60, badge: "60%", css: "none", vignette: true, tint: "" },
+                      { id: "sharpen", label: "Sharpen", defaultVal: 50, badge: "50%", css: "contrast(1.22) saturate(1.12)", vignette: false, tint: "" },
+                      { id: "rgb_split", label: "RGB Split", defaultVal: 65, badge: "Trend", css: "contrast(1.08) saturate(1.18)", vignette: false, tint: "linear-gradient(90deg, rgba(255,0,70,0.28) 0%, transparent 28%, transparent 72%, rgba(0,235,255,0.28) 100%)" },
+                      { id: "vhs", label: "VHS Retro", defaultVal: 70, badge: "Trend", css: "contrast(1.1) saturate(0.88)", vignette: false, tint: "repeating-linear-gradient(to bottom, rgba(255,255,255,0.14) 0px, rgba(255,255,255,0.14) 1px, transparent 1px, transparent 3px)" },
+                      { id: "film_grain", label: "Film Grain", defaultVal: 60, badge: "Trend", css: "contrast(1.08) sepia(0.12)", vignette: false, tint: "repeating-radial-gradient(circle at 0 0, rgba(255,255,255,0.12) 0, rgba(0,0,0,0.12) 1px, transparent 2px)" },
+                      { id: "neon_edge", label: "Neon Edge", defaultVal: 80, badge: "Trend", css: "contrast(1.5) saturate(1.8) brightness(0.9)", vignette: false, tint: "linear-gradient(135deg, rgba(168,85,247,0.26), rgba(34,211,238,0.22))" },
+                      { id: "sketch", label: "Comic Sketch", defaultVal: 80, badge: "Trend", css: "grayscale(1) contrast(2.2) brightness(1.15)", vignette: false, tint: "" },
+                      { id: "dreamy_glow", label: "Dreamy Glow", defaultVal: 65, badge: "Trend", css: "blur(2px) brightness(1.12) saturate(1.28)", vignette: false, tint: "" },
+                      { id: "night_vision", label: "Night Vision", defaultVal: 75, badge: "Trend", css: "grayscale(1) contrast(1.28) brightness(1.06)", vignette: false, tint: "rgba(16, 185, 129, 0.34)" },
+                      { id: "cyber_neon", label: "Cyber Neon", defaultVal: 75, badge: "Trend", css: "contrast(1.2) saturate(1.5) hue-rotate(-14deg)", vignette: false, tint: "rgba(56, 189, 248, 0.14)" },
                     ] as const
                   ).map((fx) => (
                     <div
@@ -879,7 +888,7 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
                           e.clientY
                         );
                       }}
-                      className="group relative flex select-none cursor-grab flex-col overflow-hidden rounded-lg border border-border/80 bg-card transition-colors hover:border-primary/60 active:cursor-grabbing"
+                      className="group relative flex min-w-0 select-none cursor-grab flex-col overflow-hidden rounded-lg border border-border/80 bg-card transition-colors hover:border-primary/60 active:cursor-grabbing"
                     >
                       <div className="relative flex h-16 items-center justify-center overflow-hidden bg-muted/60">
                         <img
@@ -897,6 +906,12 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
                             className="pointer-events-none absolute inset-0"
                           />
                         )}
+                        {fx.tint && (
+                          <div
+                            style={{ background: fx.tint }}
+                            className="pointer-events-none absolute inset-0"
+                          />
+                        )}
                         <Button
                           type="button"
                           variant="secondary"
@@ -911,9 +926,9 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
                           <PlusIcon className="size-3.5" />
                         </Button>
                       </div>
-                      <div className="flex items-center justify-between px-2 py-1.5">
-                        <span className="text-xs font-medium text-foreground">{fx.label}</span>
-                        <Badge variant="outline" className="px-1 py-0 text-[9px]">
+                      <div className="flex items-center justify-between gap-1 px-2 py-1.5">
+                        <span className="truncate text-xs font-medium text-foreground">{fx.label}</span>
+                        <Badge variant="outline" className="shrink-0 px-1 py-0 text-[9px]">
                           {fx.badge}
                         </Badge>
                       </div>
@@ -1206,14 +1221,7 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
             const targetAsset = targetClip?.assetId
               ? project.assets.find((a) => a.id === targetClip.assetId) ?? null
               : null;
-            const targetThumb =
-              targetClip?.thumbnails[0] ??
-              targetAsset?.thumbnailDataUrl ??
-              (targetAsset?.kind === "image"
-                ? isTauriRuntime()
-                  ? convertFileSrc(targetAsset.path)
-                  : targetAsset.path
-                : null);
+            void targetAsset;
 
             const q = filterQuery.trim().toLowerCase();
             const visiblePresets = FILTER_PRESETS.filter((p) => {
@@ -1251,8 +1259,8 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
             const matchedPreset = FILTER_PRESETS.find(isPresetActive) ?? null;
 
             return (
-              <div className="flex flex-col gap-3">
-                <div className="flex items-center justify-between gap-2">
+              <div className="flex w-full min-w-0 flex-col gap-3">
+                <div className="flex min-w-0 items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 min-w-0">
                     <SlidersHorizontalIcon className="size-3.5 shrink-0 text-primary" />
                     <span className="truncate text-xs font-medium text-foreground">
@@ -1353,7 +1361,7 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
                           );
                         }}
                         className={cn(
-                          "group relative flex select-none flex-col overflow-hidden rounded-lg border text-left transition-all cursor-grab active:cursor-grabbing",
+                          "group relative flex min-w-0 select-none flex-col overflow-hidden rounded-lg border text-left transition-all cursor-grab active:cursor-grabbing",
                           active
                             ? "border-primary ring-2 ring-primary/40 bg-accent/40"
                             : "border-border/80 bg-card hover:border-primary/60"

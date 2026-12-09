@@ -928,6 +928,53 @@ fn export_project_with_progress(
                     let amount = 0.2 + (intensity / 100.0) * 2.2;
                     Some(format!("unsharp=5:5:{:.2}:5:5:0.0", amount))
                 }
+                "rgb_split" => {
+                    let px = ((intensity / 100.0) * 14.0 * short_side_scale).round().max(1.0) as i32;
+                    Some(format!("rgbashift=rh={}:bh=-{}:edge=smear", px, px))
+                }
+                "vhs" => {
+                    let cpx = ((intensity / 100.0) * 10.0 * short_side_scale).round().max(2.0) as i32;
+                    let grain = ((intensity / 100.0) * 18.0).round().max(2.0) as i32;
+                    Some(format!(
+                        "chromashift=cbh={}:crh=-{},noise=alls={}:allf=t+u,eq=contrast=1.08:saturation=0.92",
+                        cpx, cpx, grain
+                    ))
+                }
+                "film_grain" => {
+                    let grain = ((intensity / 100.0) * 28.0).round().max(4.0) as i32;
+                    Some(format!("noise=alls={}:allf=t+u,eq=contrast=1.06", grain))
+                }
+                "neon_edge" => Some("edgedetect=low=0.1:high=0.4:mode=colormix".to_string()),
+                "sketch" => Some("edgedetect=low=0.08:high=0.32:mode=wires,negate".to_string()),
+                "dreamy_glow" => {
+                    let sigma = (1.0 + (intensity / 100.0) * 6.0 * short_side_scale).max(0.5);
+                    let bright = (intensity / 100.0) * 0.08;
+                    Some(format!(
+                        "gblur=sigma={:.2},eq=brightness={:.3}:saturation=1.25",
+                        sigma, bright
+                    ))
+                }
+                "night_vision" => {
+                    let grain = ((intensity / 100.0) * 14.0).round().max(2.0) as i32;
+                    Some(format!(
+                        "colorchannelmixer=0:0:0:0:0.25:0.95:0.25:0:0:0:0:0,eq=contrast=1.22:brightness=0.04,noise=alls={}:allf=t",
+                        grain
+                    ))
+                }
+                "cyber_neon" => {
+                    let k = (intensity / 100.0).clamp(0.0, 1.0);
+                    Some(format!(
+                        "colorbalance=rs={:.2}:gs={:.2}:bs={:.2}:rh={:.2}:gh={:.2}:bh={:.2},eq=contrast={:.2}:saturation={:.2}",
+                        -0.2 * k,
+                        0.1 * k,
+                        0.35 * k,
+                        -0.1 * k,
+                        0.15 * k,
+                        0.3 * k,
+                        1.0 + 0.18 * k,
+                        1.0 + 0.45 * k
+                    ))
+                }
                 _ => None,
             };
             if let Some(eff_filter) = eff_filter {

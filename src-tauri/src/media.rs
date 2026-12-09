@@ -1009,3 +1009,266 @@ fn reverse_video_clip_sync(
         preview_path: None,
     })
 }
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IsolateVocalProgressPayload {
+    clip_id: String,
+    percent: f64,
+}
+
+fn emit_isolate_progress(app: Option<&tauri::AppHandle>, clip_id: &str, percent: f64) {
+    if let Some(handle) = app {
+        let _ = handle.emit(
+            "isolate-vocal-progress",
+            IsolateVocalProgressPayload {
+                clip_id: clip_id.to_string(),
+                percent: percent.clamp(0.0, 100.0),
+            },
+        );
+    }
+}
+
+#[tauri::command]
+pub async fn isolate_vocal(
+    app: tauri::AppHandle,
+    clip_id: String,
+    path: String,
+    mode: String,
+    source_start_ms: i64,
+    duration_ms: i64,
+) -> Result<MediaAsset, AppError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        isolate_vocal_sync(
+            Some(app),
+            &clip_id,
+            &path,
+            &mode,
+            source_start_ms,
+            duration_ms,
+        )
+    })
+    .await
+    .map_err(|e| {
+        AppError::new(
+            ErrorCode::InternalError,
+            "Vocal isolation background task failed.",
+            Some(e.to_string()),
+        )
+    })?
+}
+
+fn isolate_vocal_sync(
+    app: Option<tauri::AppHandle>,
+    clip_id: &str,
+    path: &str,
+    mode: &str,
+    source_start_ms: i64,
+    duration_ms: i64,
+) -> Result<MediaAsset, AppError> {
+    let _kind = validate_media_path(path)?;
+    if mode != "keep" && mode != "remove" {
+        return Err(AppError::validation(
+            "Isolate vocal mode must be 'keep' or 'remove'.",
+        ));
+    }
+
+    let stems_root = std::env::temp_dir().join("cutline_stems");
+    std::fs::create_dir_all(&stems_root).map_err(|e| {
+        AppError::new(
+            ErrorCode::InternalError,
+            "Failed to create temporary stems directory.",
+            Some(e.to_string()),
+        )
+    })?;
+
+    let job_id = Uuid::new_v4();
+    let job_dir = stems_root.join(format!("job_{}", job_id));
+    let out_dir = job_dir.join("out");
+    std::fs::create_dir_all(&out_dir).map_err(|e| {
+        AppError::new(
+            ErrorCode::InternalError,
+            "Failed to create temporary demucs job directory.",
+            Some(e.to_string()),
+        )
+    })?;
+
+    struct JobDirGuard(PathBuf);
+    impl Drop for JobDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = JobDirGuard(job_dir.clone());
+
+    emit_isolate_progress(app.as_ref(), clip_id, 5.0);
+
+    let in_wav = job_dir.join("input.wav");
+    let in_wav_str = in_wav.to_string_lossy().to_string();
+    let ss_sec = (source_start_ms.max(0) as f64) / 1000.0;
+    let dur_sec = (duration_ms.max(100) as f64) / 1000.0;
+
+    let extract_out = hidden_low_prio_command("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-ss",
+            &format!("{ss_sec:.3}"),
+            "-t",
+            &format!("{dur_sec:.3}"),
+            "-i",
+            path,
+            "-vn",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+            &in_wav_str,
+        ])
+        .output()
+        .map_err(|e| {
+            AppError::new(
+                ErrorCode::InternalError,
+                "Failed to run FFmpeg for vocal isolation audio extraction.",
+                Some(e.to_string()),
+            )
+        })?;
+
+    if !extract_out.status.success() || !in_wav.is_file() {
+        let stderr = String::from_utf8_lossy(&extract_out.stderr).to_string();
+        return Err(AppError::new(
+            ErrorCode::InternalError,
+            "Failed to extract audio stream for vocal isolation.",
+            Some(stderr),
+        ));
+    }
+
+    emit_isolate_progress(app.as_ref(), clip_id, 15.0);
+
+    let out_dir_str = out_dir.to_string_lossy().to_string();
+    let mut py_cmd = Command::new("python");
+    py_cmd
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .args([
+            "-u",
+            "-m",
+            "demucs",
+            "--two-stems=vocals",
+            "-n",
+            "htdemucs",
+            "-j",
+            "4",
+            "-o",
+            &out_dir_str,
+            &in_wav_str,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    py_cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+
+    let mut child = py_cmd.spawn().map_err(|e| {
+        AppError::new(
+            ErrorCode::InternalError,
+            "Failed to start Python Demucs (htdemucs).",
+            Some(e.to_string()),
+        )
+    })?;
+
+    let mut stderr_buf = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let mut chunk = [0_u8; 512];
+        let mut line_acc = String::new();
+        while let Ok(n) = stderr.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            let text = String::from_utf8_lossy(&chunk[..n]);
+            stderr_buf.push_str(&text);
+            line_acc.push_str(&text);
+            if line_acc.contains('%') {
+                for part in line_acc.split(&['\r', '\n'][..]) {
+                    if let Some(pct_idx) = part.find('%') {
+                        let num_str: String = part[..pct_idx]
+                            .chars()
+                            .rev()
+                            .take_while(|c| c.is_ascii_digit() || *c == '.')
+                            .collect::<String>()
+                            .chars()
+                            .rev()
+                            .collect();
+                        if let Ok(pct) = num_str.parse::<f64>() {
+                            emit_isolate_progress(app.as_ref(), clip_id, 15.0 + pct * 0.8);
+                        }
+                    }
+                }
+                line_acc.clear();
+            }
+        }
+    }
+
+    let status = child.wait().map_err(|e| {
+        AppError::new(
+            ErrorCode::InternalError,
+            "Failed waiting for Demucs (htdemucs) process.",
+            Some(e.to_string()),
+        )
+    })?;
+
+    if !status.success() {
+        let details = if stderr_buf.contains("No module named") {
+            "Demucs is not installed in Python. Run: pip install demucs".to_string()
+        } else {
+            stderr_buf
+        };
+        return Err(AppError::new(
+            ErrorCode::InternalError,
+            "Demucs (htdemucs) vocal separation failed.",
+            Some(details),
+        ));
+    }
+
+    let stem_filename = if mode == "keep" {
+        "vocals.wav"
+    } else {
+        "no_vocals.wav"
+    };
+    let generated_stem = out_dir.join("htdemucs").join("input").join(stem_filename);
+    if !generated_stem.is_file() {
+        return Err(AppError::new(
+            ErrorCode::InternalError,
+            format!("Demucs output stem '{}' was not created.", stem_filename),
+            None,
+        ));
+    }
+
+    let final_stem = stems_root.join(format!("stem_{}_{}.wav", mode, job_id));
+    std::fs::copy(&generated_stem, &final_stem).map_err(|e| {
+        AppError::new(
+            ErrorCode::InternalError,
+            "Failed to save isolated vocal stem.",
+            Some(e.to_string()),
+        )
+    })?;
+
+    emit_isolate_progress(app.as_ref(), clip_id, 98.0);
+    let final_str = final_stem.to_string_lossy().to_string();
+    let mut asset = import_single_media_path(&final_str)?;
+    let suffix = if mode == "keep" {
+        "Vocals"
+    } else {
+        "Instrumental"
+    };
+    asset.name = Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| format!("{} ({})", n, suffix))
+        .unwrap_or_else(|| format!("Audio ({})", suffix));
+
+    emit_isolate_progress(app.as_ref(), clip_id, 100.0);
+    Ok(asset)
+}

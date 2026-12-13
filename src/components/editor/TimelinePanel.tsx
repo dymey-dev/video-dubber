@@ -223,7 +223,7 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
     renameTimeline,
   } = useEditor();
 
-  const [speechScope, setSpeechScope] = useState<"current" | "all">("current");
+  const [speechScope, setSpeechScope] = useState<"current" | "all" | "missing">("current");
   const [editingTimelineId, setEditingTimelineId] = useState<string | null>(null);
   const [editingTimelineName, setEditingTimelineName] = useState("");
 
@@ -973,6 +973,24 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
   const isSelectedImage =
     selectedClip?.kind === "video" && selectedClipAsset?.kind === "image";
 
+  const missingAudioCaptionIds = useMemo(() => {
+    const voiceoverTrack = project.tracks.find(
+      (t) => t.kind === "audio" && t.audioRole === "voiceover"
+    );
+    const voiceoverClips = voiceoverTrack
+      ? project.clips.filter((c) => c.trackId === voiceoverTrack.id && c.kind === "audio")
+      : [];
+    return project.clips
+      .filter((c) => {
+        if (c.kind !== "captions" || c.captionProps?.isText) return false;
+        const text = (c.captionProps?.text || c.name).trim();
+        if (!text || !/[\p{L}\p{N}]/u.test(text)) return false;
+        return !voiceoverClips.some((a) => Math.abs(a.startMs - c.startMs) <= 40);
+      })
+      .sort((a, b) => a.startMs - b.startMs)
+      .map((c) => c.id);
+  }, [project.tracks, project.clips]);
+
   return (
     <section
       style={{ height }}
@@ -1293,7 +1311,10 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
                       variant="secondary"
                       size="sm"
                       className="h-7 gap-1.5 px-2 text-[11px]"
-                      disabled={ttsGenerating}
+                      disabled={
+                        ttsGenerating ||
+                        (speechScope === "missing" && missingAudioCaptionIds.length === 0)
+                      }
                       onClick={() => {
                         const activeProfile =
                           voiceProfiles.find(
@@ -1306,7 +1327,9 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
                                 .filter((c) => c.kind === "captions" && !c.captionProps?.isText)
                                 .sort((a, b) => a.startMs - b.startMs)
                                 .map((c) => c.id)
-                            : [selectedClip.id];
+                            : speechScope === "missing"
+                              ? missingAudioCaptionIds
+                              : [selectedClip.id];
                         if (targetIds.length === 0) return;
                         void generateCaptionTts(targetIds, voice, false, true);
                       }}
@@ -1328,26 +1351,56 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
                   <TooltipContent>
                     {speechScope === "all"
                       ? "Generate speech for all captions"
-                      : "Generate speech for selected caption"}
+                      : speechScope === "missing"
+                        ? "Regenerate speech for captions missing audio"
+                        : "Generate speech for selected caption"}
                   </TooltipContent>
                 </Tooltip>
 
                 <Select
                   value={speechScope}
-                  onValueChange={(v) => setSpeechScope(v as "current" | "all")}
+                  onValueChange={(v) => setSpeechScope(v as "current" | "all" | "missing")}
                   disabled={ttsGenerating}
                 >
                   <SelectTrigger
                     aria-label="Speech generation scope"
-                    className="h-7 w-22 px-2 text-[11px]"
+                    className="h-7 w-24 px-2 text-[11px]"
                   >
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="current">Current</SelectItem>
                     <SelectItem value="all">All</SelectItem>
+                    <SelectItem value="missing">Missing</SelectItem>
                   </SelectContent>
                 </Select>
+
+                {missingAudioCaptionIds.length > 0 && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-7 gap-1 px-2 text-[11px] border-amber-500/40 text-amber-600 hover:bg-amber-500/10 hover:text-amber-600 dark:text-amber-400"
+                        disabled={ttsGenerating}
+                        onClick={() => {
+                          const activeProfile =
+                            voiceProfiles.find(
+                              (p) => p.id === selectedClip.captionProps?.voiceProfileId
+                            ) ?? voiceProfiles[0];
+                          const voice = activeProfile?.voiceShortName ?? "km-KH-PisethNeural";
+                          void generateCaptionTts(missingAudioCaptionIds, voice, false, true);
+                        }}
+                      >
+                        <RefreshCwIcon className="size-3" />
+                        <span>Missing ({missingAudioCaptionIds.length})</span>
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      Regenerate {missingAudioCaptionIds.length} missing caption audio(s)
+                    </TooltipContent>
+                  </Tooltip>
+                )}
               </div>
             </>
           )}

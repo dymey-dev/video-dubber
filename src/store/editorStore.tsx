@@ -153,6 +153,28 @@ function compactMagneticVideoTrack(
   });
 }
 
+function isSharedLibraryAsset(asset: MediaAsset): boolean {
+  const p = asset.path.toLowerCase();
+  return (
+    !p.includes("cutline_tts") &&
+    !p.includes("cutline_stems") &&
+    !p.includes("cutline_reversed") &&
+    !p.includes("cutline_voice")
+  );
+}
+
+function collectSharedLibraryAssets(sessions: TimelineSession[]): MediaAsset[] {
+  const byId = new Map<string, MediaAsset>();
+  for (const tl of sessions) {
+    for (const a of tl.project.assets) {
+      if (isSharedLibraryAsset(a) && !byId.has(a.id)) {
+        byId.set(a.id, a);
+      }
+    }
+  }
+  return Array.from(byId.values());
+}
+
 export function resolveSameTrackNonOverlap(
   clips: TimelineClip[],
   activeClipId: string,
@@ -909,16 +931,21 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
 
   const createTimeline = useCallback(() => {
     const snapped = buildActiveSnapshot(timelinesRef.current);
+    const sharedAssets = collectSharedLibraryAssets(snapped);
     const existingNames = new Set(snapped.map((t) => t.name));
     let num = snapped.length + 1;
     while (existingNames.has(`Timeline ${String(num).padStart(2, "0")}`)) {
       num += 1;
     }
     const name = `Timeline ${String(num).padStart(2, "0")}`;
+    const nextProject: ProjectDocument = {
+      ...createBlankProjectFallback(name),
+      assets: sharedAssets,
+    };
     const nextSession: TimelineSession = {
       id: `timeline-${crypto.randomUUID().slice(0, 8)}`,
       name,
-      project: createBlankProjectFallback(name),
+      project: nextProject,
       past: [],
       future: [],
       currentTimeMs: 0,
@@ -1012,6 +1039,44 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
       setProject((prev) => updater(prev));
     },
     []
+  );
+
+  const updateTimelineSessionProject = useCallback(
+    (timelineId: string, updater: (prev: ProjectDocument) => ProjectDocument) => {
+      if (activeTimelineIdRef.current === timelineId) {
+        setProject((prev) => updater(prev));
+      } else {
+        setTimelinesState((prevList) =>
+          prevList.map((tl) =>
+            tl.id === timelineId ? { ...tl, project: updater(tl.project) } : tl
+          )
+        );
+      }
+    },
+    []
+  );
+
+  const commitToTimeline = useCallback(
+    (timelineId: string, updater: (prev: ProjectDocument) => ProjectDocument) => {
+      if (activeTimelineIdRef.current === timelineId) {
+        commitProject(updater);
+        return;
+      }
+      setTimelinesState((prevList) =>
+        prevList.map((tl) => {
+          if (tl.id !== timelineId) return tl;
+          const next = updater(tl.project);
+          if (next === tl.project) return tl;
+          return {
+            ...tl,
+            project: next,
+            past: [...tl.past.slice(-(MAX_HISTORY - 1)), tl.project],
+            future: [],
+          };
+        })
+      );
+    },
+    [commitProject]
   );
 
   const setCurrentTimeMs = useCallback(
@@ -1260,6 +1325,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
         if (paths.length === 0) return;
         setIsImporting(true);
 
+        const targetTimelineId = activeTimelineIdRef.current;
         const importedAll: MediaAsset[] = [];
         const CHUNK_SIZE = 6;
         for (let offset = 0; offset < paths.length; offset += CHUNK_SIZE) {
@@ -1267,10 +1333,25 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
           const res = await commands.importMedia({ paths: chunk });
           if (res.assets.length > 0) {
             importedAll.push(...res.assets);
-            commitProject((prev) => ({
+            commitToTimeline(targetTimelineId, (prev) => ({
               ...prev,
               assets: [...prev.assets, ...res.assets],
             }));
+            setTimelinesState((prevList) =>
+              prevList.map((tl) => {
+                if (tl.id === targetTimelineId) return tl;
+                const existingIds = new Set(tl.project.assets.map((a) => a.id));
+                const added = res.assets.filter((a) => !existingIds.has(a.id));
+                if (added.length === 0) return tl;
+                return {
+                  ...tl,
+                  project: {
+                    ...tl.project,
+                    assets: [...tl.project.assets, ...added],
+                  },
+                };
+              })
+            );
           }
         }
         setIsImporting(false);
@@ -1308,7 +1389,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
             });
             if (thumbRes.thumbnails.length === 0) return;
             videoThumbStripCacheRef.current.set(importedAsset.id, thumbRes.thumbnails);
-            setProject((prev) => ({
+            updateTimelineSessionProject(targetTimelineId, (prev) => ({
               ...prev,
               clips: prev.clips.map((c) =>
                 c.assetId === importedAsset.id && c.thumbnails.length <= 1
@@ -1324,7 +1405,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
               bins: 360,
             });
             if (waveRes.peaks.length === 0) return;
-            setProject((prev) => ({
+            const applyWave = (prev: ProjectDocument): ProjectDocument => ({
               ...prev,
               assets: prev.assets.map((a) =>
                 a.id === importedAsset.id ? { ...a, waveformPeaks: waveRes.peaks } : a
@@ -1334,18 +1415,34 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
                   ? { ...c, waveformPeaks: waveRes.peaks }
                   : c
               ),
-            }));
+            });
+            setProject(applyWave);
+            setTimelinesState((prevList) =>
+              prevList.map((tl) =>
+                tl.id === activeTimelineIdRef.current
+                  ? tl
+                  : { ...tl, project: applyWave(tl.project) }
+              )
+            );
           });
 
           void runWithLimit(proxyCandidates, 1, async (importedAsset) => {
             const proxyPath = await commands.prepareVideoProxy(importedAsset.path);
             if (!proxyPath) return;
-            setProject((prev) => ({
+            const applyProxy = (prev: ProjectDocument): ProjectDocument => ({
               ...prev,
               assets: prev.assets.map((a) =>
                 a.id === importedAsset.id ? { ...a, previewPath: proxyPath } : a
               ),
-            }));
+            });
+            setProject(applyProxy);
+            setTimelinesState((prevList) =>
+              prevList.map((tl) =>
+                tl.id === activeTimelineIdRef.current
+                  ? tl
+                  : { ...tl, project: applyProxy(tl.project) }
+              )
+            );
           });
         }
         setErrorBanner(null);
@@ -1355,7 +1452,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
         setIsImporting(false);
       }
     },
-    [commitProject]
+    [commitToTimeline, updateTimelineSessionProject]
   );
 
   const addAssetToTimeline = useCallback(
@@ -2123,6 +2220,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
           return;
         }
 
+        const targetTimelineId = activeTimelineIdRef.current;
         const allCaptionsSorted = projectRef.current.clips
           .filter((c) => c.kind === "captions")
           .sort((a, b) => a.startMs - b.startMs);
@@ -2179,7 +2277,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
           successCount += 1;
 
           // Place each generated audio clip on the timeline immediately as it completes
-          updateProjectTransient((prev) => {
+          updateTimelineSessionProject(targetTimelineId, (prev) => {
             let voiceoverTrack = prev.tracks.find(
               (t) => t.kind === "audio" && t.audioRole === "voiceover"
             );
@@ -2303,8 +2401,22 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (successCount > 0) {
-          setPast((p) => [...p.slice(-(MAX_HISTORY - 1)), snapshotBeforeBatch]);
-          setFuture([]);
+          if (activeTimelineIdRef.current === targetTimelineId) {
+            setPast((p) => [...p.slice(-(MAX_HISTORY - 1)), snapshotBeforeBatch]);
+            setFuture([]);
+          } else {
+            setTimelinesState((prevList) =>
+              prevList.map((tl) =>
+                tl.id === targetTimelineId
+                  ? {
+                      ...tl,
+                      past: [...tl.past.slice(-(MAX_HISTORY - 1)), snapshotBeforeBatch],
+                      future: [],
+                    }
+                  : tl
+              )
+            );
+          }
         }
 
         if (successCount === 0) {
@@ -2331,7 +2443,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
         setTtsProgress(null);
       }
     },
-    [updateProjectTransient]
+    [updateTimelineSessionProject]
   );
 
   const addAudioTrack = useCallback(
@@ -2787,6 +2899,26 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
           clips: nextClips,
         };
       });
+      setTimelinesState((prevList) =>
+        prevList.map((tl) => {
+          if (tl.id === activeTimelineIdRef.current) return tl;
+          const nextAssets = tl.project.assets.filter((a) => !toDelete.has(a.id));
+          const filteredClips = tl.project.clips.filter(
+            (c) => !(c.assetId && toDelete.has(c.assetId))
+          );
+          const finalTracks = pruneEmptyExtraTracks(tl.project.tracks, filteredClips);
+          const nextClips = compactMagneticVideoTrack(filteredClips, finalTracks);
+          return {
+            ...tl,
+            project: {
+              ...tl.project,
+              assets: nextAssets,
+              tracks: finalTracks,
+              clips: nextClips,
+            },
+          };
+        })
+      );
       if (removedClipIds.size > 0) {
         setSelectedClipIds((prev) => {
           const next = prev.filter((id) => !removedClipIds.has(id));
@@ -3512,6 +3644,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
 
       let unlisten: (() => void) | undefined;
       try {
+        const targetTimelineId = activeTimelineIdRef.current;
         const target = projectRef.current.clips.find((c) => c.id === clipId);
         if (!target || target.kind !== "audio" || !target.assetId) return;
 
@@ -3600,7 +3733,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
         nextEntry.isRestored = false;
         isolatedStemCacheRef.current.set(clipId, nextEntry);
 
-        commitProject((prev) => ({
+        commitToTimeline(targetTimelineId, (prev) => ({
           ...prev,
           assets: [...prev.assets, stemAsset],
           clips: prev.clips.map((c) =>
@@ -3626,7 +3759,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
         setIsolateProgress(null);
       }
     },
-    [commitProject, isolatingClipId]
+    [commitToTimeline, isolatingClipId]
   );
 
   const updateClipsProps = useCallback(

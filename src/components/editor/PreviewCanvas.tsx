@@ -68,7 +68,8 @@ type MaskProps = {
 function getMaskBoundingBox(
   mp: MaskProps | null | undefined,
   w: number,
-  h: number
+  h: number,
+  stageScale = 1
 ): { cx: number; cy: number; boxW: number; boxH: number; rot: number } {
   const maskType = mp?.maskType ?? "none";
   const s = clamp((mp?.maskSize ?? 100) / 100, 0.1, 3.0);
@@ -100,8 +101,8 @@ function getMaskBoundingBox(
   }
 
   return {
-    cx: w / 2 + (mp?.maskPositionX ?? 0),
-    cy: h / 2 + (mp?.maskPositionY ?? 0),
+    cx: w / 2 + (mp?.maskPositionX ?? 0) * stageScale,
+    cy: h / 2 + (mp?.maskPositionY ?? 0) * stageScale,
     boxW,
     boxH,
     rot: mp?.maskRotation ?? 0,
@@ -111,15 +112,16 @@ function getMaskBoundingBox(
 function buildVideoMaskCss(
   vp: MaskProps | null | undefined,
   w: number,
-  h: number
+  h: number,
+  stageScale = 1
 ): React.CSSProperties {
   const maskType = vp?.maskType ?? "none";
   if (maskType === "none" || w <= 0 || h <= 0) return {};
 
   const feather = clamp(vp?.maskFeather ?? 0, 0, 100);
   const s = clamp((vp?.maskSize ?? 100) / 100, 0.1, 3.0);
-  const px = vp?.maskPositionX ?? 0;
-  const py = vp?.maskPositionY ?? 0;
+  const px = (vp?.maskPositionX ?? 0) * stageScale;
+  const py = (vp?.maskPositionY ?? 0) * stageScale;
   const rot = vp?.maskRotation ?? 0;
   const invert = Boolean(vp?.maskInvert);
 
@@ -844,13 +846,15 @@ export function PreviewCanvas() {
   };
 
   const mediaBaseSize = getMediaBaseSize(activeVideoAsset);
+  const stageScale = Math.max(0.05, Math.min(stageSize.width, stageSize.height) / 360);
 
   const getMediaCenter = (posX: number, posY: number) => {
     const rect = stageRef.current?.getBoundingClientRect();
     if (!rect) return { cx: 0, cy: 0 };
+    const z = canvasZoom / 100 || 1;
     return {
-      cx: rect.left + rect.width / 2 + posX,
-      cy: rect.top + rect.height / 2 + posY,
+      cx: rect.left + rect.width / 2 + posX * stageScale * z,
+      cy: rect.top + rect.height / 2 + posY * stageScale * z,
     };
   };
 
@@ -907,16 +911,17 @@ export function PreviewCanvas() {
 
     const onMove = (ev: MouseEvent) => {
       const z = canvasZoom / 100 || 1;
-      const dx = (ev.clientX - startX) / z;
-      const dy = (ev.clientY - startY) / z;
-      if (!moved && Math.hypot(dx, dy) < 2) return;
+      const dx = (ev.clientX - startX) / (z * stageScale);
+      const dy = (ev.clientY - startY) / (z * stageScale);
+      if (!moved && Math.hypot(dx * stageScale, dy * stageScale) < 2) return;
       moved = true;
       latestX = Math.round(origX + dx);
       latestY = Math.round(origY + dy);
-      const snapX = Math.abs(latestX) <= 6;
-      const snapY = Boolean(stageRect) && Math.abs(origCenterOffsetY + dy) <= 6;
+      const snapThresh = 6 / stageScale;
+      const snapX = Math.abs(latestX) <= snapThresh;
+      const snapY = Boolean(stageRect) && Math.abs(origCenterOffsetY + dy * stageScale) <= 6;
       if (snapX) latestX = 0;
-      if (snapY) latestY = Math.round(origY - origCenterOffsetY);
+      if (snapY) latestY = Math.round(origY - origCenterOffsetY / stageScale);
       setCenterGuides({ x: snapX, y: snapY });
       updateClipProps(
         capClip.id,
@@ -989,14 +994,15 @@ export function PreviewCanvas() {
 
     const onMove = (ev: MouseEvent) => {
       const z = canvasZoom / 100 || 1;
-      const dx = (ev.clientX - startX) / z;
-      const dy = (ev.clientY - startY) / z;
-      if (!moved && Math.hypot(dx, dy) < 2) return;
+      const dx = (ev.clientX - startX) / (z * stageScale);
+      const dy = (ev.clientY - startY) / (z * stageScale);
+      if (!moved && Math.hypot(dx * stageScale, dy * stageScale) < 2) return;
       moved = true;
       latestX = Math.round(origX + dx);
       latestY = Math.round(origY + dy);
-      const snapX = Math.abs(latestX) <= 6;
-      const snapY = Math.abs(latestY) <= 6;
+      const snapThresh = 6 / stageScale;
+      const snapX = Math.abs(latestX) <= snapThresh;
+      const snapY = Math.abs(latestY) <= snapThresh;
       if (snapX) latestX = 0;
       if (snapY) latestY = 0;
       setCenterGuides({ x: snapX, y: snapY });
@@ -1321,8 +1327,8 @@ export function PreviewCanvas() {
                           mixBlendMode: (layerVp?.blendMode || "normal") as React.CSSProperties["mixBlendMode"],
                           filter: buildVideoFilterCss(layerVp, Math.min(stageSize.width, stageSize.height)),
                           clipPath: buildVideoCropCss(layerVp),
-                          transform: `translate(${layerVp?.positionX ?? 0}px, ${
-                            layerVp?.positionY ?? 0
+                          transform: `translate(${(layerVp?.positionX ?? 0) * stageScale}px, ${
+                            (layerVp?.positionY ?? 0) * stageScale
                           }px) scale(${
                             ((layerVp?.scale ?? 100) / 100) * (layerVp?.flipHorizontal ? -1 : 1)
                           }, ${
@@ -1330,7 +1336,7 @@ export function PreviewCanvas() {
                           }) rotate(${
                             layerVp?.rotation ?? 0
                           }deg)`,
-                          ...buildVideoMaskCss(layerVp, layerSize.width, layerSize.height),
+                          ...buildVideoMaskCss(layerVp, layerSize.width, layerSize.height, stageScale),
                         }}
                         className="absolute shrink-0 object-contain cursor-move"
                       />
@@ -1392,8 +1398,8 @@ export function PreviewCanvas() {
                         mixBlendMode: (layerVp?.blendMode || "normal") as React.CSSProperties["mixBlendMode"],
                         filter: buildVideoFilterCss(layerVp, Math.min(stageSize.width, stageSize.height)),
                         clipPath: buildVideoCropCss(layerVp),
-                        transform: `translate(${layerVp?.positionX ?? 0}px, ${
-                          layerVp?.positionY ?? 0
+                        transform: `translate(${(layerVp?.positionX ?? 0) * stageScale}px, ${
+                          (layerVp?.positionY ?? 0) * stageScale
                         }px) scale(${
                           ((layerVp?.scale ?? 100) / 100) * (layerVp?.flipHorizontal ? -1 : 1)
                         }, ${
@@ -1401,7 +1407,7 @@ export function PreviewCanvas() {
                         }) rotate(${
                           layerVp?.rotation ?? 0
                         }deg)`,
-                        ...buildVideoMaskCss(layerVp, layerSize.width, layerSize.height),
+                        ...buildVideoMaskCss(layerVp, layerSize.width, layerSize.height, stageScale),
                       }}
                       className="absolute shrink-0 object-contain cursor-move"
                     />
@@ -1449,11 +1455,11 @@ export function PreviewCanvas() {
                 const stageShort = Math.min(stageSize.width, stageSize.height);
                 const overlayStyle = buildEffectOverlayStyle(ep, stageShort);
                 if (!overlayStyle) return null;
-                const maskCss = buildVideoMaskCss(ep, stageSize.width, stageSize.height);
+                const maskCss = buildVideoMaskCss(ep, stageSize.width, stageSize.height, stageScale);
                 const isEffSelected = selectedClipId === effClip.id;
                 const box =
                   isEffSelected && stageSize.width > 0 && stageSize.height > 0
-                    ? getMaskBoundingBox(ep, stageSize.width, stageSize.height)
+                    ? getMaskBoundingBox(ep, stageSize.width, stageSize.height, stageScale)
                     : null;
 
                 const startBoxDrag = (
@@ -1464,7 +1470,7 @@ export function PreviewCanvas() {
                   e.preventDefault();
                   const startClientX = e.clientX;
                   const startClientY = e.clientY;
-                  const initBox = getMaskBoundingBox(ep, stageSize.width, stageSize.height);
+                  const initBox = getMaskBoundingBox(ep, stageSize.width, stageSize.height, stageScale);
                   const rad = (initBox.rot * Math.PI) / 180;
                   const cosR = Math.cos(rad);
                   const sinR = Math.sin(rad);
@@ -1476,12 +1482,13 @@ export function PreviewCanvas() {
                       : ep.maskType;
 
                   const computePatch = (clientX: number, clientY: number): Partial<EffectClipProps> => {
-                    const rawDx = clientX - startClientX;
-                    const rawDy = clientY - startClientY;
+                    const z = canvasZoom / 100 || 1;
+                    const rawDx = (clientX - startClientX) / z;
+                    const rawDy = (clientY - startClientY) / z;
                     if (mode === "move") {
                       return {
-                        maskPositionX: Math.round(initPosX + rawDx),
-                        maskPositionY: Math.round(initPosY + rawDy),
+                        maskPositionX: Math.round(initPosX + rawDx / stageScale),
+                        maskPositionY: Math.round(initPosY + rawDy / stageScale),
                       };
                     }
 
@@ -1519,8 +1526,8 @@ export function PreviewCanvas() {
                       ...(nextMaskType ? { maskType: nextMaskType } : {}),
                       maskWidth: Number(((newW / stageSize.width) * 100).toFixed(1)),
                       maskHeight: Number(((newH / stageSize.height) * 100).toFixed(1)),
-                      maskPositionX: Math.round(initPosX + worldShiftX),
-                      maskPositionY: Math.round(initPosY + worldShiftY),
+                      maskPositionX: Math.round(initPosX + worldShiftX / stageScale),
+                      maskPositionY: Math.round(initPosY + worldShiftY / stageScale),
                     };
                   };
 
@@ -1764,7 +1771,9 @@ export function PreviewCanvas() {
                         : undefined,
                       opacity: clamp((capProps.opacity ?? 100) / 100, 0, 1),
                       width: customBoxWidth ? `${customBoxWidth}px` : undefined,
-                      transform: `translate(${capProps.positionX ?? 0}px, ${capProps.positionY ?? 0}px) rotate(${capProps.rotation ?? 0}deg)`,
+                      transform: `translate(${(capProps.positionX ?? 0) * stageScale}px, ${
+                        (capProps.positionY ?? 0) * stageScale
+                      }px) rotate(${capProps.rotation ?? 0}deg)`,
                     }}
                     className={cn(
                       "absolute right-0 left-0 mx-auto z-20 rounded px-2.5 py-1 whitespace-pre-wrap break-words select-none",
@@ -1911,7 +1920,7 @@ export function PreviewCanvas() {
                   style={{
                     width: gizmoWidth,
                     height: gizmoHeight,
-                    transform: `translate(${vp.positionX}px, ${vp.positionY}px) rotate(${vp.rotation}deg)`,
+                    transform: `translate(${vp.positionX * stageScale}px, ${vp.positionY * stageScale}px) rotate(${vp.rotation}deg)`,
                   }}
                   className="pointer-events-auto relative border-2 border-ring cursor-move"
                   onMouseDown={(e) => {
@@ -1991,15 +2000,17 @@ export function PreviewCanvas() {
                       corner: "bottom-right" | "bottom-left" | "top-left" | "top-right"
                     ) => {
                       const pipScale = 35;
-                      const margin = 12;
-                      const offsetX = Math.max(
-                        0,
-                        (stageSize.width - mediaBaseSize.width * (pipScale / 100)) / 2 - margin
-                      );
-                      const offsetY = Math.max(
-                        0,
-                        (stageSize.height - mediaBaseSize.height * (pipScale / 100)) / 2 - margin
-                      );
+                      const margin = 12 * stageScale;
+                      const offsetX =
+                        Math.max(
+                          0,
+                          (stageSize.width - mediaBaseSize.width * (pipScale / 100)) / 2 - margin
+                        ) / stageScale;
+                      const offsetY =
+                        Math.max(
+                          0,
+                          (stageSize.height - mediaBaseSize.height * (pipScale / 100)) / 2 - margin
+                        ) / stageScale;
                       updateClipProps(activeVideoClip.id, {
                         videoProps: {
                           scale: pipScale,
@@ -2014,7 +2025,7 @@ export function PreviewCanvas() {
                       setOverlayToolbarOpen(false);
                     };
 
-                    const gizmoTopInStage = (stageSize.height - gizmoHeight) / 2 + vp.positionY;
+                    const gizmoTopInStage = (stageSize.height - gizmoHeight) / 2 + vp.positionY * stageScale;
                     const toolbarTopPx = Math.max(-40, 6 - (44 + gizmoTopInStage));
 
                     return (

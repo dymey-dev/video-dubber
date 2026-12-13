@@ -68,7 +68,7 @@ function formatSrtTimestamp(ms: number): string {
 }
 
 export function ExportPopover({ children }: ExportPopoverProps) {
-  const { project, previewStageSize, timelines, getTimelineProjects } = useEditor();
+  const { project, timelines, getTimelineProjects } = useEditor();
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<ExportView>("menu");
   const [moreOpen, setMoreOpen] = useState(false);
@@ -217,8 +217,8 @@ export function ExportPopover({ children }: ExportPopoverProps) {
             format,
             quality,
             burnCaptions,
-            previewWidth: previewStageSize.width,
-            previewHeight: previewStageSize.height,
+            previewWidth: null,
+            previewHeight: null,
           },
         });
         completedCount += 1;
@@ -302,8 +302,8 @@ export function ExportPopover({ children }: ExportPopoverProps) {
           format: targetFormat,
           quality,
           burnCaptions,
-          previewWidth: previewStageSize.width,
-          previewHeight: previewStageSize.height,
+          previewWidth: null,
+          previewHeight: null,
         },
       });
 

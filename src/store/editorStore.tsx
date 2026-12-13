@@ -3665,7 +3665,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
           cachedStem &&
           projectRef.current.assets.some((a) => a.id === cachedStem.assetId)
         ) {
-          commitProject((prev) => ({
+          commitToTimeline(targetTimelineId, (prev) => ({
             ...prev,
             clips: prev.clips.map((c) =>
               c.id === clipId

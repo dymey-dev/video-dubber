@@ -22,3 +22,5 @@ ts-rs = { version = "10", features = ["serde-compat"] }
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"
 thiserror = "2"
+tauri-plugin-updater = "2.14.1"
+tauri-plugin-process = "2.4.0"

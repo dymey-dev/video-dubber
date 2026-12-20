@@ -58,6 +58,7 @@ import { Separator } from "@/components/ui/separator";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { isTauriRuntime } from "@/lib/commands";
 import { formatTimecode, formatTimecodeFrames } from "@/lib/timecode";
+import { getUiStrings } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { useEditor } from "@/store/editorStore";
 
@@ -102,7 +103,9 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
     deleteTranscriptSegment,
     addTranscriptToCaptions,
     setActiveTool,
+    uiLanguage,
   } = useEditor();
+  const t = getUiStrings(uiLanguage);
 
   const [captionsListOpen, setCaptionsListOpen] = useState(false);
   const [pasteDialogOpen, setPasteDialogOpen] = useState(false);
@@ -393,7 +396,7 @@ export function LibraryPanel({ width, collapsed, onToggleCollapse }: LibraryPane
     >
       {/* Header */}
       <div className="flex h-10 shrink-0 items-center justify-between border-b border-border px-3">
-        <span className="text-xs font-semibold capitalize text-foreground">{activeTool}</span>
+        <span className="text-xs font-semibold capitalize text-foreground">{t[activeTool]}</span>
         <Tooltip>
           <TooltipTrigger asChild>
             <Button

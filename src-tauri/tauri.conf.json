@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Cutline",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "identifier": "com.cutline.editor",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -29,7 +29,8 @@
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
+    "createUpdaterArtifacts": true,
     "targets": "all",
     "resources": [
       "bin/ffmpeg.exe",
@@ -41,5 +42,13 @@
       "icons/128x128@2x.png",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDMyQzAzNUVGODhFRUI5OTQKUldTVXVlNkk3elhBTXVQL01qWlFrR2lUQkk5MkRyM3l2Ly91VjlLNzFva0ZpaU55a3dnQ051YncK",
+      "endpoints": [
+        "https://github.com/dymey-dev/video-dubber/releases/latest/download/latest.json"
+      ]
+    }
   }
 }

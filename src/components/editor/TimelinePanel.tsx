@@ -43,13 +43,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -215,6 +208,7 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
     generateCaptionTts,
     ttsGenerating,
     ttsProgress,
+    ttsFailedCount,
     timelines,
     activeTimelineId,
     createTimeline,
@@ -223,7 +217,6 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
     renameTimeline,
   } = useEditor();
 
-  const [speechScope, setSpeechScope] = useState<"current" | "all" | "missing">("current");
   const [editingTimelineId, setEditingTimelineId] = useState<string | null>(null);
   const [editingTimelineName, setEditingTimelineName] = useState("");
 
@@ -980,6 +973,7 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
     const voiceoverClips = voiceoverTrack
       ? project.clips.filter((c) => c.trackId === voiceoverTrack.id && c.kind === "audio")
       : [];
+    if (voiceoverClips.length === 0 && ttsFailedCount === 0) return [];
     return project.clips
       .filter((c) => {
         if (c.kind !== "captions" || c.captionProps?.isText) return false;
@@ -989,7 +983,7 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
       })
       .sort((a, b) => a.startMs - b.startMs)
       .map((c) => c.id);
-  }, [project.tracks, project.clips]);
+  }, [project.tracks, project.clips, ttsFailedCount]);
 
   return (
     <section
@@ -1304,104 +1298,110 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
 
               <div className="mx-1 h-4 w-px bg-border" />
 
-              <div className="flex items-center gap-1">
+              <DropdownMenu>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label="Generate speech"
+                        disabled={ttsGenerating}
+                      >
+                        {ttsGenerating ? (
+                          <Loader2Icon className="size-3.5 animate-spin" />
+                        ) : (
+                          <AudioLinesIcon className="size-3.5" />
+                        )}
+                      </Button>
+                    </DropdownMenuTrigger>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    {ttsGenerating
+                      ? ttsProgress && ttsProgress.total > 1
+                        ? `Generating speech (${ttsProgress.completed}/${ttsProgress.total})`
+                        : "Generating speech..."
+                      : "Generate speech"}
+                  </TooltipContent>
+                </Tooltip>
+                <DropdownMenuContent align="start">
+                  <DropdownMenuItem
+                    onClick={() => {
+                      const activeProfile =
+                        voiceProfiles.find(
+                          (p) => p.id === selectedClip.captionProps?.voiceProfileId
+                        ) ?? voiceProfiles[0];
+                      const voice = activeProfile?.voiceShortName ?? "km-KH-PisethNeural";
+                      void generateCaptionTts([selectedClip.id], voice, false, true);
+                    }}
+                  >
+                    <AudioLinesIcon />
+                    Generate current
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onClick={() => {
+                      const activeProfile =
+                        voiceProfiles.find(
+                          (p) => p.id === selectedClip.captionProps?.voiceProfileId
+                        ) ?? voiceProfiles[0];
+                      const voice = activeProfile?.voiceShortName ?? "km-KH-PisethNeural";
+                      const targetIds = project.clips
+                        .filter((c) => c.kind === "captions" && !c.captionProps?.isText)
+                        .sort((a, b) => a.startMs - b.startMs)
+                        .map((c) => c.id);
+                      if (targetIds.length === 0) return;
+                      void generateCaptionTts(targetIds, voice, false, true);
+                    }}
+                  >
+                    <LayersIcon />
+                    Generate all
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    disabled={missingAudioCaptionIds.length === 0}
+                    onClick={() => {
+                      if (missingAudioCaptionIds.length === 0) return;
+                      const activeProfile =
+                        voiceProfiles.find(
+                          (p) => p.id === selectedClip.captionProps?.voiceProfileId
+                        ) ?? voiceProfiles[0];
+                      const voice = activeProfile?.voiceShortName ?? "km-KH-PisethNeural";
+                      void generateCaptionTts(missingAudioCaptionIds, voice, false, true);
+                    }}
+                  >
+                    <RefreshCwIcon />
+                    Regenerate missing
+                    {missingAudioCaptionIds.length > 0 ? ` (${missingAudioCaptionIds.length})` : ""}
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+
+              {missingAudioCaptionIds.length > 0 && (
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <Button
-                      variant="secondary"
-                      size="sm"
-                      className="h-7 gap-1.5 px-2 text-[11px]"
-                      disabled={
-                        ttsGenerating ||
-                        (speechScope === "missing" && missingAudioCaptionIds.length === 0)
-                      }
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label={`Regenerate ${missingAudioCaptionIds.length} missing caption audio(s)`}
+                      className="text-amber-600 hover:bg-amber-500/10 hover:text-amber-600 dark:text-amber-400"
+                      disabled={ttsGenerating}
                       onClick={() => {
                         const activeProfile =
                           voiceProfiles.find(
                             (p) => p.id === selectedClip.captionProps?.voiceProfileId
                           ) ?? voiceProfiles[0];
                         const voice = activeProfile?.voiceShortName ?? "km-KH-PisethNeural";
-                        const targetIds =
-                          speechScope === "all"
-                            ? project.clips
-                                .filter((c) => c.kind === "captions" && !c.captionProps?.isText)
-                                .sort((a, b) => a.startMs - b.startMs)
-                                .map((c) => c.id)
-                            : speechScope === "missing"
-                              ? missingAudioCaptionIds
-                              : [selectedClip.id];
-                        if (targetIds.length === 0) return;
-                        void generateCaptionTts(targetIds, voice, false, true);
+                        void generateCaptionTts(missingAudioCaptionIds, voice, false, true);
                       }}
                     >
-                      {ttsGenerating ? (
-                        <Loader2Icon className="size-3.5 animate-spin" />
-                      ) : (
-                        <AudioLinesIcon className="size-3.5" />
-                      )}
-                      <span>
-                        {ttsGenerating
-                          ? ttsProgress && ttsProgress.total > 1
-                            ? `${ttsProgress.completed}/${ttsProgress.total}`
-                            : "Generating..."
-                          : "Speech"}
-                      </span>
+                      <RefreshCwIcon className="size-3.5" />
                     </Button>
                   </TooltipTrigger>
                   <TooltipContent>
-                    {speechScope === "all"
-                      ? "Generate speech for all captions"
-                      : speechScope === "missing"
-                        ? "Regenerate speech for captions missing audio"
-                        : "Generate speech for selected caption"}
+                    Regenerate {missingAudioCaptionIds.length} missing audio(s)
                   </TooltipContent>
                 </Tooltip>
-
-                <Select
-                  value={speechScope}
-                  onValueChange={(v) => setSpeechScope(v as "current" | "all" | "missing")}
-                  disabled={ttsGenerating}
-                >
-                  <SelectTrigger
-                    aria-label="Speech generation scope"
-                    className="h-7 w-24 px-2 text-[11px]"
-                  >
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="current">Current</SelectItem>
-                    <SelectItem value="all">All</SelectItem>
-                    <SelectItem value="missing">Missing</SelectItem>
-                  </SelectContent>
-                </Select>
-
-                {missingAudioCaptionIds.length > 0 && (
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="h-7 gap-1 px-2 text-[11px] border-amber-500/40 text-amber-600 hover:bg-amber-500/10 hover:text-amber-600 dark:text-amber-400"
-                        disabled={ttsGenerating}
-                        onClick={() => {
-                          const activeProfile =
-                            voiceProfiles.find(
-                              (p) => p.id === selectedClip.captionProps?.voiceProfileId
-                            ) ?? voiceProfiles[0];
-                          const voice = activeProfile?.voiceShortName ?? "km-KH-PisethNeural";
-                          void generateCaptionTts(missingAudioCaptionIds, voice, false, true);
-                        }}
-                      >
-                        <RefreshCwIcon className="size-3" />
-                        <span>Missing ({missingAudioCaptionIds.length})</span>
-                      </Button>
-                    </TooltipTrigger>
-                    <TooltipContent>
-                      Regenerate {missingAudioCaptionIds.length} missing caption audio(s)
-                    </TooltipContent>
-                  </Tooltip>
-                )}
-              </div>
+              )}
             </>
           )}
 
@@ -1410,25 +1410,29 @@ export function TimelinePanel({ height, onResizeStart }: TimelinePanelProps) {
               <div className="mx-1 h-4 w-px bg-border" />
 
               <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={Boolean(isolatingClipId)}
-                    className="h-7 gap-1.5 px-2 text-[11px]"
-                  >
-                    {isolatingClipId === selectedClip.id ? (
-                      <Loader2Icon className="size-3.5 animate-spin" />
-                    ) : (
-                      <MicIcon className="size-3.5" />
-                    )}
-                    <span>
-                      {isolatingClipId === selectedClip.id
-                        ? `Isolating ${Math.round(isolateProgress?.percent ?? 0)}%`
-                        : "Isolate vocal"}
-                    </span>
-                  </Button>
-                </DropdownMenuTrigger>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label="Isolate vocal"
+                        disabled={Boolean(isolatingClipId)}
+                      >
+                        {isolatingClipId === selectedClip.id ? (
+                          <Loader2Icon className="size-3.5 animate-spin" />
+                        ) : (
+                          <MicIcon className="size-3.5" />
+                        )}
+                      </Button>
+                    </DropdownMenuTrigger>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    {isolatingClipId === selectedClip.id
+                      ? `Isolating ${Math.round(isolateProgress?.percent ?? 0)}%`
+                      : "Isolate vocal"}
+                  </TooltipContent>
+                </Tooltip>
                 <DropdownMenuContent align="start">
                   <DropdownMenuItem
                     onClick={() => void isolateVocalFromClip(selectedClip.id, "keep")}

@@ -68,7 +68,7 @@ function formatSrtTimestamp(ms: number): string {
 }
 
 export function ExportPopover({ children }: ExportPopoverProps) {
-  const { project, timelines, getTimelineProjects } = useEditor();
+  const { project, timelines, getTimelineProjects, exportDir } = useEditor();
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<ExportView>("menu");
   const [moreOpen, setMoreOpen] = useState(false);
@@ -88,7 +88,7 @@ export function ExportPopover({ children }: ExportPopoverProps) {
   const [exportState, setExportState] = useState<"exporting" | "success" | "error">("exporting");
   const [exportErrorText, setExportErrorText] = useState<string | null>(null);
   const cancelRequestedRef = useRef(false);
-  const [batchDir, setBatchDir] = useState<string>("");
+  const [batchDir, setBatchDir] = useState<string>(() => exportDir || "");
   const [batchItems, setBatchItems] = useState<BatchQueueItem[]>([]);
   const [isBatchRunning, setIsBatchRunning] = useState(false);
   const batchCancelledRef = useRef(false);
@@ -104,8 +104,11 @@ export function ExportPopover({ children }: ExportPopoverProps) {
       setCaptionsOpen(false);
       setExportName(project.name);
       setSubmitMessage(null);
+      if (!batchDir && exportDir) {
+        setBatchDir(exportDir);
+      }
     }
-  }, [open, project.name]);
+  }, [open, project.name, batchDir, exportDir]);
 
   const coverThumbSrc = useMemo(() => {
     const firstVisualClip = [...project.clips]
@@ -266,8 +269,13 @@ export function ExportPopover({ children }: ExportPopoverProps) {
             : targetFormat === "mov"
               ? "QuickTime Movie"
               : "MP4 Video";
+        const sep = exportDir.includes("\\") ? "\\" : "/";
+        const defaultFullPath =
+          exportDir && !exportDir.startsWith("%")
+            ? `${exportDir.replace(/[\\/]+$/, "")}${sep}${outputPath}`
+            : outputPath;
         const chosen = await saveDialog({
-          defaultPath: outputPath,
+          defaultPath: defaultFullPath,
           filters: [{ name: filterName, extensions: [targetFormat] }],
         });
         if (!chosen) return;
@@ -363,8 +371,13 @@ export function ExportPopover({ children }: ExportPopoverProps) {
     const safeName = (exportName.trim() || project.name || "captions").replace(/[\\/:*?"<>|]/g, "_");
     try {
       if (isTauriRuntime()) {
+        const sep = exportDir.includes("\\") ? "\\" : "/";
+        const defaultCapPath =
+          exportDir && !exportDir.startsWith("%")
+            ? `${exportDir.replace(/[\\/]+$/, "")}${sep}${safeName}.${ext}`
+            : `${safeName}.${ext}`;
         const chosen = await saveDialog({
-          defaultPath: `${safeName}.${ext}`,
+          defaultPath: defaultCapPath,
           filters: [
             {
               name: ext === "srt" ? "SRT Subtitles" : "Text File",

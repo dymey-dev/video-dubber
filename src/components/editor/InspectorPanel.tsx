@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { readTextFile, writeTextFile } from "@tauri-apps/plugin-fs";
 import {
   AlignCenterIcon,
   AlignLeftIcon,
@@ -13,6 +15,7 @@ import {
   ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  DownloadIcon,
   HeadphonesIcon,
   ItalicIcon,
   Loader2Icon,
@@ -25,6 +28,7 @@ import {
   RotateCcwIcon,
   Trash2Icon,
   UnderlineIcon,
+  UploadIcon,
   Volume2Icon,
   XIcon,
 } from "lucide-react";
@@ -860,6 +864,54 @@ function CaptionTtsTab({
   );
 }
 
+function parsePronunciationImportText(
+  raw: string
+): Array<{ word: string; phonetic: string; matchCase?: boolean }> {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      const list = Array.isArray(parsed)
+        ? parsed
+        : typeof parsed === "object" &&
+            parsed !== null &&
+            Array.isArray((parsed as { rules?: unknown }).rules)
+          ? (parsed as { rules: unknown[] }).rules
+          : [];
+      return list
+        .filter(
+          (item): item is { word: string; phonetic: string; matchCase?: boolean } =>
+            typeof item === "object" &&
+            item !== null &&
+            typeof (item as { word?: unknown }).word === "string" &&
+            typeof (item as { phonetic?: unknown }).phonetic === "string"
+        )
+        .map((item) => ({
+          word: item.word,
+          phonetic: item.phonetic,
+          matchCase: Boolean(item.matchCase),
+        }));
+    } catch {
+      // Fall through to line-by-line parser
+    }
+  }
+
+  const results: Array<{ word: string; phonetic: string }> = [];
+  for (const line of trimmed.split(/\r?\n/)) {
+    const clean = line.trim();
+    if (!clean || clean.startsWith("#")) continue;
+    const match = clean.match(/^(.+?)\s*(?:->|=>|\t|,|=)\s*(.+)$/);
+    if (!match) continue;
+    const word = match[1].replace(/^["']|["']$/g, "").trim();
+    const phonetic = match[2].replace(/^["']|["']$/g, "").trim();
+    if (word && phonetic && word.toLowerCase() !== "word") {
+      results.push({ word, phonetic });
+    }
+  }
+  return results;
+}
+
 function CaptionPronunciationTab({
   captionText,
   voiceProfileId,
@@ -873,6 +925,7 @@ function CaptionPronunciationTab({
     addPronunciationEntry,
     updatePronunciationEntry,
     removePronunciationEntry,
+    importPronunciationEntries,
     reportError,
   } = useEditor();
   const [wordInput, setWordInput] = useState("");
@@ -881,7 +934,9 @@ function CaptionPronunciationTab({
   const [editWord, setEditWord] = useState("");
   const [editPhonetic, setEditPhonetic] = useState("");
   const [testingId, setTestingId] = useState<string | null>(null);
+  const [ioStatus, setIoStatus] = useState<string | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeProfile =
     (voiceProfileId ? voiceProfiles.find((p) => p.id === voiceProfileId) : undefined) ??
@@ -898,6 +953,75 @@ function CaptionPronunciationTab({
     addPronunciationEntry(wordInput, phoneticInput);
     setWordInput("");
     setPhoneticInput("");
+  };
+
+  const applyImportedText = (raw: string) => {
+    const parsed = parsePronunciationImportText(raw);
+    const count = importPronunciationEntries(parsed);
+    if (count > 0) {
+      setIoStatus(`Imported ${count} rule${count > 1 ? "s" : ""}.`);
+    } else {
+      setIoStatus("No valid pronunciation rules found in file.");
+    }
+  };
+
+  const handleImportRules = async () => {
+    setIoStatus(null);
+    if (!isTauriRuntime()) {
+      fileInputRef.current?.click();
+      return;
+    }
+    try {
+      const chosen = await openDialog({
+        title: "Import Pronunciation Rules",
+        multiple: false,
+        filters: [
+          { name: "Pronunciation Rules", extensions: ["json", "csv", "txt"] },
+        ],
+      });
+      if (typeof chosen !== "string" || !chosen) return;
+      const content = await readTextFile(chosen);
+      applyImportedText(content);
+    } catch (err) {
+      reportError(err);
+    }
+  };
+
+  const handleExportRules = async () => {
+    if (pronunciationDict.length === 0) return;
+    setIoStatus(null);
+    const payload = JSON.stringify(
+      pronunciationDict.map((e) => ({
+        word: e.word,
+        phonetic: e.phonetic,
+        ...(e.matchCase ? { matchCase: true } : {}),
+      })),
+      null,
+      2
+    );
+    if (!isTauriRuntime()) {
+      const blob = new Blob([payload], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "pronunciation-rules.json";
+      a.click();
+      URL.revokeObjectURL(url);
+      setIoStatus(`Exported ${pronunciationDict.length} rule${pronunciationDict.length > 1 ? "s" : ""}.`);
+      return;
+    }
+    try {
+      const chosen = await saveDialog({
+        title: "Export Pronunciation Rules",
+        defaultPath: "pronunciation-rules.json",
+        filters: [{ name: "JSON", extensions: ["json"] }],
+      });
+      if (!chosen) return;
+      await writeTextFile(chosen, payload);
+      setIoStatus(`Exported ${pronunciationDict.length} rule${pronunciationDict.length > 1 ? "s" : ""}.`);
+    } catch (err) {
+      reportError(err);
+    }
   };
 
   const handleTestSpeak = async (id: string, textToSpeak: string) => {
@@ -1008,11 +1132,51 @@ function CaptionPronunciationTab({
 
       {/* Dictionary list */}
       <div className="flex flex-col gap-1.5">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <Label className="text-[11px] text-muted-foreground">
             Saved rules ({pronunciationDict.length})
           </Label>
+          <div className="flex items-center gap-1">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,.csv,.txt"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (!file) return;
+                void file.text().then(applyImportedText).catch(reportError);
+              }}
+            />
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-6 gap-1 px-2 text-[10px]"
+              onClick={() => void handleImportRules()}
+              title="Import rules (.json, .csv, .txt)"
+            >
+              <UploadIcon className="size-3" />
+              Import
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-6 gap-1 px-2 text-[10px]"
+              disabled={pronunciationDict.length === 0}
+              onClick={() => void handleExportRules()}
+              title="Export rules as JSON"
+            >
+              <DownloadIcon className="size-3" />
+              Export
+            </Button>
+          </div>
         </div>
+        {ioStatus && (
+          <p className="text-[10px] text-muted-foreground">{ioStatus}</p>
+        )}
         {pronunciationDict.length === 0 ? (
           <p className="rounded-md border border-dashed border-border py-4 text-center text-[11px] text-muted-foreground">
             No pronunciation rules yet.

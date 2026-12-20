@@ -9,7 +9,9 @@ import React, {
 } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { join, videoDir } from "@tauri-apps/api/path";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import type { UiLanguage } from "@/lib/i18n";
 import type { AppError } from "@/bindings/AppError";
 import type { AspectRatio } from "@/bindings/AspectRatio";
 import type { AudioClipProps } from "@/bindings/AudioClipProps";
@@ -443,6 +445,14 @@ export function applyPronunciationDictionary(
 
 interface EditorContextValue {
   project: ProjectDocument;
+  themeMode: "light" | "dark";
+  setThemeMode: (mode: "light" | "dark") => void;
+  uiLanguage: UiLanguage;
+  setUiLanguage: (lang: UiLanguage) => void;
+  exportDir: string;
+  defaultExportDir: string;
+  setExportDir: (dir: string) => void;
+  resetExportDir: () => void;
   projectFilePath: string | null;
   getCurrentTimeMs: () => number;
   subscribeCurrentTime: (listener: (ms: number) => void) => () => void;
@@ -492,6 +502,9 @@ interface EditorContextValue {
     matchCase?: boolean
   ) => void;
   removePronunciationEntry: (entryId: string) => void;
+  importPronunciationEntries: (
+    entries: Array<{ word: string; phonetic: string; matchCase?: boolean }>
+  ) => number;
   setActiveTool: (tool: ToolTab) => void;
   setCurrentTimeMs: (ms: number) => void;
   setIsPlaying: (playing: boolean) => void;
@@ -542,6 +555,7 @@ interface EditorContextValue {
   ) => Promise<void>;
   ttsGenerating: boolean;
   ttsProgress: { completed: number; total: number } | null;
+  ttsFailedCount: number;
   transcriptSegments: TranscriptSegment[];
   transcriptLanguage: string | null;
   isTranscribing: boolean;
@@ -628,6 +642,93 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
   );
   const [past, setPast] = useState<ProjectDocument[]>([]);
   const [future, setFuture] = useState<ProjectDocument[]>([]);
+  const [themeMode, setThemeModeState] = useState<"light" | "dark">(() => {
+    try {
+      return localStorage.getItem("cutline.theme.v1") === "dark" ? "dark" : "light";
+    } catch {
+      return "light";
+    }
+  });
+  const [uiLanguage, setUiLanguageState] = useState<UiLanguage>(() => {
+    try {
+      return localStorage.getItem("cutline.lang.v1") === "km" ? "km" : "en";
+    } catch {
+      return "en";
+    }
+  });
+  const [defaultExportDir, setDefaultExportDir] = useState<string>("%USERPROFILE%\\Videos\\Cutline");
+  const [exportDir, setExportDirState] = useState<string>(() => {
+    try {
+      return localStorage.getItem("cutline.exportDir.v1") || "%USERPROFILE%\\Videos\\Cutline";
+    } catch {
+      return "%USERPROFILE%\\Videos\\Cutline";
+    }
+  });
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", themeMode === "dark");
+  }, [themeMode]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const vDir = await videoDir();
+        const resolved = await join(vDir, "Cutline");
+        if (cancelled) return;
+        setDefaultExportDir(resolved);
+        const saved = localStorage.getItem("cutline.exportDir.v1");
+        if (!saved) {
+          setExportDirState(resolved);
+        }
+      } catch {
+        // Keep fallback path
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const setThemeMode = useCallback((mode: "light" | "dark") => {
+    setThemeModeState(mode);
+    try {
+      localStorage.setItem("cutline.theme.v1", mode);
+    } catch {
+      // Ignore storage error
+    }
+  }, []);
+
+  const setUiLanguage = useCallback((lang: UiLanguage) => {
+    setUiLanguageState(lang);
+    try {
+      localStorage.setItem("cutline.lang.v1", lang);
+    } catch {
+      // Ignore storage error
+    }
+  }, []);
+
+  const setExportDir = useCallback((dir: string) => {
+    const clean = dir.trim();
+    if (!clean) return;
+    setExportDirState(clean);
+    try {
+      localStorage.setItem("cutline.exportDir.v1", clean);
+    } catch {
+      // Ignore storage error
+    }
+  }, []);
+
+  const resetExportDir = useCallback(() => {
+    setExportDirState(defaultExportDir);
+    try {
+      localStorage.removeItem("cutline.exportDir.v1");
+    } catch {
+      // Ignore storage error
+    }
+  }, [defaultExportDir]);
+
   const [projectFilePath, setProjectFilePath] = useState<string | null>(null);
   const [activeTimelineId, setActiveTimelineId] = useState<string>("timeline-1");
   const [timelinesState, setTimelinesState] = useState<TimelineSession[]>(() => [
@@ -765,6 +866,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     message: string;
   } | null>(null);
   const [ttsProgress, setTtsProgress] = useState<{ completed: number; total: number } | null>(null);
+  const [ttsFailedCount, setTtsFailedCount] = useState<number>(0);
   const [errorBanner, setErrorBanner] = useState<AppError | null>(null);
   const [voiceProfiles, setVoiceProfiles] = useState<VoiceProfile[]>(() => loadVoiceProfiles());
   const [pronunciationDict, setPronunciationDict] = useState<PronunciationEntry[]>(() =>
@@ -2229,6 +2331,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
         if (targets.length === 0) return;
 
         setTtsGenerating(true);
+        setTtsFailedCount(0);
         setTtsProgress({ completed: 0, total: targets.length });
         onProgress?.(0, targets.length);
 
@@ -2420,12 +2523,14 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (successCount === 0) {
+          setTtsFailedCount(failedCount);
           if (firstError) {
             setErrorBanner(firstError);
           }
           return;
         }
 
+        setTtsFailedCount(failedCount);
         if (failedCount > 0) {
           setErrorBanner({
             code: firstError?.code ?? "internalError",
@@ -3981,6 +4086,39 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
+  const importPronunciationEntries = useCallback(
+    (entries: Array<{ word: string; phonetic: string; matchCase?: boolean }>): number => {
+      const cleaned = entries
+        .map((e) => ({
+          word: e.word.trim(),
+          phonetic: e.phonetic.trim(),
+          matchCase: Boolean(e.matchCase),
+        }))
+        .filter((e) => e.word.length > 0 && e.phonetic.length > 0);
+      if (cleaned.length === 0) return 0;
+
+      const dedupedByKey = new Map<string, { word: string; phonetic: string; matchCase: boolean }>();
+      for (const item of cleaned) {
+        dedupedByKey.set(item.word.toLowerCase(), item);
+      }
+
+      setPronunciationDict((prev) => {
+        const remaining = prev.filter((e) => !dedupedByKey.has(e.word.trim().toLowerCase()));
+        const imported: PronunciationEntry[] = Array.from(dedupedByKey.values()).map((item) => ({
+          id: crypto.randomUUID(),
+          word: item.word,
+          phonetic: item.phonetic,
+          matchCase: item.matchCase,
+        }));
+        const next = [...imported, ...remaining];
+        savePronunciationDict(next);
+        return next;
+      });
+      return dedupedByKey.size;
+    },
+    []
+  );
+
   const applyVoiceProfileToAllCaptions = useCallback(
     (profileId: string) => {
       commitProject((prev) => ({
@@ -4065,6 +4203,14 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
 
   const value: EditorContextValue = {
     project,
+    themeMode,
+    setThemeMode,
+    uiLanguage,
+    setUiLanguage,
+    exportDir,
+    defaultExportDir,
+    setExportDir,
+    resetExportDir,
     projectFilePath,
     getCurrentTimeMs,
     subscribeCurrentTime,
@@ -4101,6 +4247,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     addPronunciationEntry,
     updatePronunciationEntry,
     removePronunciationEntry,
+    importPronunciationEntries,
     setActiveTool,
     setCurrentTimeMs,
     setIsPlaying,
@@ -4140,6 +4287,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
     generateCaptionTts,
     ttsGenerating,
     ttsProgress,
+    ttsFailedCount,
     transcriptSegments,
     transcriptLanguage,
     isTranscribing,

@@ -9,6 +9,7 @@ import {
   TypeIcon,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { getUiStrings } from "@/lib/i18n";
 import { useEditor, type ToolTab } from "@/store/editorStore";
 
 const TOOLS: { id: ToolTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
@@ -26,7 +27,8 @@ interface ToolRailProps {
 }
 
 export function ToolRail({ onSelectTool }: ToolRailProps) {
-  const { activeTool, setActiveTool } = useEditor();
+  const { activeTool, setActiveTool, uiLanguage } = useEditor();
+  const t = getUiStrings(uiLanguage);
 
   return (
     <nav
@@ -53,7 +55,7 @@ export function ToolRail({ onSelectTool }: ToolRailProps) {
             )}
           >
             <Icon className="size-4" />
-            <span>{tool.label}</span>
+            <span>{t[tool.id]}</span>
           </button>
         );
       })}

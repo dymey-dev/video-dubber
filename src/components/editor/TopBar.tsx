@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
@@ -91,7 +92,13 @@ export function TopBar() {
   const [draftName, setDraftName] = useState(project.name);
   const [zoomMenuOpen, setZoomMenuOpen] = useState(false);
   const zoomMenuRef = useRef<HTMLDivElement | null>(null);
+  const [appVersion, setAppVersion] = useState("0.1.1");
   const [settingsOpen, setSettingsOpen] = useState(false);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    void getVersion().then((v) => setAppVersion(v)).catch(() => {});
+  }, []);
   const [updateOpen, setUpdateOpen] = useState(false);
   const [updatePhase, setUpdatePhase] = useState<
     "checking" | "up-to-date" | "available" | "downloading" | "installed" | "error"
@@ -580,7 +587,7 @@ export function TopBar() {
           <DialogHeader>
             <DialogTitle>{t.checkForUpdate}</DialogTitle>
             <DialogDescription>
-              {t.currentVersion}: v0.1.0
+              {t.currentVersion}: v{appVersion}
             </DialogDescription>
           </DialogHeader>
           <div className="flex flex-col items-center gap-2 py-4 text-center">
@@ -735,7 +742,7 @@ export function TopBar() {
               draggable={false}
             />
             <h3 className="text-base font-semibold tracking-tight text-foreground">Cutline</h3>
-            <p className="text-xs text-muted-foreground">Version 0.1.0</p>
+            <p className="text-xs text-muted-foreground">Version {appVersion}</p>
             <p className="mt-2 text-[11px] text-muted-foreground">
               © {CURRENT_YEAR} Cutline. {t.allRightsReserved}
             </p>
